@@ -18,9 +18,16 @@ const router = express.Router();
 // pas à ClicBillet vers l'application qui partage le même compte marchand — la signature
 // HMAC-SHA512 reste valide côté destinataire puisqu'elle porte sur ce même corps brut avec la
 // même clé secrète Paystack, donc son propre vérificateur de webhook fonctionne sans changement.
-async function relayForeignPaystackEvent(req: express.Request, targetUrl: string = PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL): Promise<boolean> {
+// `target.envName` ne sert qu'aux journaux : il dit quelle variable manque ou quel relais a échoué.
+async function relayForeignPaystackEvent(
+  req: express.Request,
+  target: { url: string; envName: string } = { url: PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL, envName: "PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL" },
+  reference: string = ""
+): Promise<boolean> {
+  const targetUrl = target.url;
+  const refPrefix = reference.slice(0, 4); // préfixe seulement : suffit à reconnaître l'application, sans journaliser toute la référence
   if (!targetUrl) {
-    console.warn("[Paystack Webhook] Événement d'une autre application reçu mais aucune URL de relais n'est configurée pour cette référence (PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL ou PAYSTACK_IVOIRESOURCE_WEBHOOK_URL) — ignoré.");
+    console.warn(`[Paystack Webhook] Événement ${refPrefix}… à relayer mais ${target.envName} n'est pas configurée — ignoré.`);
     return false;
   }
   try {
@@ -31,11 +38,13 @@ async function relayForeignPaystackEvent(req: express.Request, targetUrl: string
         "Content-Type": "application/json",
         ...(signature ? { "x-paystack-signature": String(signature) } : {})
       },
-      body: (req as any).rawBody ?? JSON.stringify(req.body || {})
+      body: (req as any).rawBody ?? JSON.stringify(req.body || {}),
+      // Un destinataire qui ne répond pas ne doit pas bloquer ce webhook jusqu'à l'abandon de Paystack (qui renverrait l'événement).
+      signal: AbortSignal.timeout(8000)
     });
     return relayRes.ok;
   } catch (err: any) {
-    console.error("[Paystack Webhook] Échec du relais vers l'autre application:", err.message);
+    console.error(`[Paystack Webhook] Échec du relais ${refPrefix}… vers ${target.envName}:`, err.message);
     return false;
   }
 }
@@ -61,8 +70,10 @@ router.post("/api/webhooks/paystack", async (req: express.Request, res: express.
   if (rawReference && !rawReference.startsWith("ORD-")) {
     // IvoireSource (références "IVS-") a sa propre destination ; toute autre référence étrangère
     // continue d'aller vers l'application historique (inchangé).
-    const target = rawReference.startsWith("IVS-") ? PAYSTACK_IVOIRESOURCE_WEBHOOK_URL : PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL;
-    const relayed = await relayForeignPaystackEvent(req, target);
+    const target = rawReference.startsWith("IVS-")
+      ? { url: PAYSTACK_IVOIRESOURCE_WEBHOOK_URL, envName: "PAYSTACK_IVOIRESOURCE_WEBHOOK_URL" }
+      : { url: PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL, envName: "PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL" };
+    const relayed = await relayForeignPaystackEvent(req, target, rawReference);
     return res.status(relayed ? 200 : 502).json({ status: relayed ? "success" : "error" });
   }
 
