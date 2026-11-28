@@ -56,6 +56,28 @@ const ACCOUNT_LOCKOUT_THRESHOLD = 5;
 const ACCOUNT_LOCKOUT_DURATION_MS = 15 * 60 * 1000;
 
 // Authentication Endpoints
+// Plafonne l'e-mail « une inscription a été tentée » à un envoi par adresse et par heure.
+// Sans cela, un attaquant qui répète l'inscription avec l'adresse d'une victime inonderait sa
+// boîte (email bombing) et épuiserait le quota d'envoi Resend — le rate limit par IP ne suffit
+// pas (rotation d'IP). Compteur partagé en base, fiable en serverless. Sans Supabase (dev
+// local) on laisse passer : aucun enjeu d'abus.
+async function peutEnvoyerNoticeInscription(email: string): Promise<boolean> {
+  if (!isSupabaseEnabled || !supabase) return true;
+  try {
+    const { data, error } = await supabase.rpc("rate_limit_check", {
+      p_key: `register-notice:${email}`,
+      p_max: 1,
+      p_window_seconds: 3600,
+    });
+    if (error) throw error;
+    const ligne = Array.isArray(data) ? data[0] : data;
+    return ligne?.allowed !== false;
+  } catch (err: any) {
+    console.warn(`[Register] Throttle de la notification indisponible (${err?.message}) : envoi laissé passer.`);
+    return true;
+  }
+}
+
 router.post("/api/auth/register", registerRateLimiter, validateRegister, async (req: express.Request, res: express.Response) => {
   const { email, password, name, role } = req.body;
 
@@ -76,21 +98,17 @@ router.post("/api/auth/register", registerRateLimiter, validateRegister, async (
 
   if (isSupabaseEnabled && supabase) {
     try {
-      // 1. Compte déjà existant : on ne le révèle pas. On renvoie la même réponse que pour une
-      // vraie inscription et on prévient par e-mail la personne réellement concernée, sans rien
-      // créer ni toucher au compte existant.
+      // On interroge notre table users, mais SANS court-circuiter la réponse ici : renvoyer
+      // immédiatement pour un compte existant (une seule requête) alors que le chemin « nouveau
+      // compte » enchaîne signUp + INSERT (plusieurs allers-retours) se distingue au chronomètre
+      // et rouvre l'énumération. On appelle donc signUp dans les DEUX cas, pour aligner la latence.
       const { data: existingUser } = await supabase
         .from("users")
         .select("id, name, email")
         .eq("email", normalizedEmail)
         .maybeSingle();
 
-      if (existingUser) {
-        runInBackground(sendExistingAccountNoticeEmail({ email: existingUser.email, name: existingUser.name || "" }));
-        return res.status(201).json(pendingConfirmationResponse);
-      }
-
-      // 2. Register inside Supabase Auth via le flux signUp() standard : c'est le seul chemin
+      // Register inside Supabase Auth via le flux signUp() standard : c'est le seul chemin
       // qui déclenche l'email de confirmation natif de Supabase Auth. L'API Admin
       // (auth.admin.createUser avec email_confirm: true) créait auparavant des comptes déjà
       // confirmés sans jamais vérifier que l'email appartient réellement à la personne qui
@@ -108,11 +126,33 @@ router.post("/api/auth/register", registerRateLimiter, validateRegister, async (
         }
       });
 
-      if (clientError) {
-        return res.status(400).json({ error: clientError.message });
-      }
-      const authUser = clientData?.user;
+      // Compte déjà inscrit, détecté SANS jamais le révéler au client. Trois signaux : notre
+      // propre table (fait autorité) ; l'erreur « already registered » de Supabase (cas d'un
+      // compte orphelin présent dans l'Auth mais pas dans users — sinon son message brut,
+      // renvoyé tel quel, rouvrait l'énumération) ; et l'utilisateur « obfusqué » (identities
+      // vide) que signUp renvoie sans erreur pour une adresse déjà confirmée.
+      const dejaInscrit =
+        Boolean(existingUser) ||
+        /already|registered|exist|déjà/i.test(clientError?.message || "") ||
+        (!clientError && Array.isArray(clientData?.user?.identities) && clientData.user.identities.length === 0);
 
+      if (dejaInscrit) {
+        const cible = existingUser ?? { email: normalizedEmail, name: "" };
+        if (await peutEnvoyerNoticeInscription(normalizedEmail)) {
+          runInBackground(sendExistingAccountNoticeEmail({ email: cible.email, name: cible.name || "" }));
+        }
+        return res.status(201).json(pendingConfirmationResponse);
+      }
+
+      if (clientError) {
+        // Erreur non liée à l'existence (rare : email et mot de passe sont déjà validés en
+        // amont). Message générique ; le texte brut de Supabase reste en log seulement, le
+        // renvoyer pouvait divulguer l'état d'un compte.
+        console.warn(`[Register] Échec signUp pour ${normalizedEmail} : ${clientError.message}`);
+        return res.status(400).json({ error: "Inscription impossible pour le moment. Vérifiez vos informations et réessayez." });
+      }
+
+      const authUser = clientData?.user;
       if (!authUser) {
         return res.status(500).json({ error: "Échec de l'enregistrement de l'utilisateur sur l'authentification Supabase." });
       }
@@ -167,7 +207,9 @@ router.post("/api/auth/register", registerRateLimiter, validateRegister, async (
   const exists = db.users.find((u: any) => u.email.toLowerCase() === email.toLowerCase());
   if (exists) {
     // Repli local : même traitement anti-énumération que la branche Supabase.
-    runInBackground(sendExistingAccountNoticeEmail({ email: exists.email, name: exists.name || "" }));
+    if (await peutEnvoyerNoticeInscription(exists.email.toLowerCase())) {
+      runInBackground(sendExistingAccountNoticeEmail({ email: exists.email, name: exists.name || "" }));
+    }
     return res.status(201).json(pendingConfirmationResponse);
   }
 

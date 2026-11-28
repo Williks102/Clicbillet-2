@@ -8,7 +8,7 @@ import express from "express";
 import { verifyPaystackSignature } from "../lib/security.js";
 import { checkoutRateLimiter } from "../lib/rateLimiters.js";
 import { normalizeReferenceIdentifier, findTicketsByReference, confirmPaymentForTickets, notifyPaymentFailedForTickets, verifyPaidAmount } from "../lib/paymentConfirmation.js";
-import { PAYSTACK_SECRET_KEY, PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL, PAYSTACK_IVOIRESOURCE_WEBHOOK_URL } from "../lib/config.js";
+import { PAYSTACK_SECRET_KEY, PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL, PAYSTACK_IVOIRESOURCE_WEBHOOK_URL, IS_NON_DEV_DEPLOYMENT } from "../lib/config.js";
 
 const PAYSTACK_API_BASE = "https://api.paystack.co";
 
@@ -172,8 +172,9 @@ router.post("/api/dev/simulate-payment", async (req: express.Request, res: expre
   // et n'est pas "development", quelle que soit la valeur (ou l'absence) de NODE_ENV — ce qui
   // couvre le cas d'une preview/production Vercel où NODE_ENV n'aurait pas été positionné à
   // "production" comme attendu.
-  const isNonDevVercelDeployment = Boolean(process.env.VERCEL_ENV) && process.env.VERCEL_ENV !== "development";
-  if (isNonDevVercelDeployment || process.env.NODE_ENV === "production") {
+  // Même détection « déploiement non-dev » que le garde cron (centralisée dans config.ts),
+  // pour que les deux ne divergent jamais.
+  if (IS_NON_DEV_DEPLOYMENT) {
     return res.status(404).json({ error: "Route disponible uniquement en développement." });
   }
 
