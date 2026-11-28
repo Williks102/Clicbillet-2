@@ -1,13 +1,20 @@
-name: Android APK (debug)
+name: Mobile (lint + Android)
 
 on:
-  push:
-    branches: [ccr-66ac8c03-0jbl6q]
+  pull_request:
     paths: ["mobile/**", ".github/workflows/android-apk.yml"]
+  push:
+    branches: [main]
+    paths: ["mobile/**", ".github/workflows/android-apk.yml"]
+  # Déclenchement manuel : compile aussi l'APK debug et le publie en artefact.
   workflow_dispatch:
 
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
+  check:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -24,13 +31,18 @@ jobs:
           distribution: temurin
           java-version: 17
       - run: npm ci
+      # Contrôle principal : types de l'app.
       - run: npm run lint
+      # Vérifie aussi que les plugins (dont la signature release) s'appliquent au gabarit Expo courant.
       - run: npx expo prebuild --platform android --no-install
         env:
           EXPO_PUBLIC_API_URL: https://www.clicbillet.com
-      - run: ./gradlew assembleDebug --no-daemon
+      # Build complet de l'APK : uniquement à la demande (économise les minutes Actions).
+      - if: github.event_name == 'workflow_dispatch'
+        run: ./gradlew assembleDebug --no-daemon
         working-directory: mobile/android
-      - uses: actions/upload-artifact@v4
+      - if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
         with:
           name: clicbillet-debug-apk
           path: mobile/android/app/build/outputs/apk/debug/app-debug.apk

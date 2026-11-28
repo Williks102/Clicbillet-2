@@ -50,7 +50,7 @@ Empreintes de la **clé d'upload** (utile uniquement pour tester l'AAB hors Play
    Installez l'app depuis le lien de test et vérifiez : onboarding, inscription/connexion, billets, scanner, achat (WebView), **bouton Google**.
 2. *Test fermé* (compte personnel) : 12 testeurs, 14 jours, puis *Demander l'accès à la production*.
 3. *Production* → *Créer une version* → choisir les pays → envoyer à la révision. Premier examen : de quelques jours à une semaine.
-4. À chaque nouvelle version : augmenter `versionCode` (et `version`) dans `mobile/app.json`, recompiler l'AAB.
+4. À chaque nouvelle version : augmenter `versionCode` et `version` dans `mobile/app.json`, **et `version` dans `mobile/package.json`** (à garder identique), puis recompiler l'AAB.
 
 ## 6. Suppression de compte (obligatoire pour une app avec création de compte)
 Google exige : une option **dans l'app** et une **page web** où l'on peut demander la suppression.
