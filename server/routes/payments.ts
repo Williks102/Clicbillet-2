@@ -18,25 +18,42 @@ const router = express.Router();
 // pas à ClicBillet vers l'application qui partage le même compte marchand — la signature
 // HMAC-SHA512 reste valide côté destinataire puisqu'elle porte sur ce même corps brut avec la
 // même clé secrète Paystack, donc son propre vérificateur de webhook fonctionne sans changement.
-async function relayForeignPaystackEvent(req: express.Request, targetUrl: string = PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL): Promise<boolean> {
-  if (!targetUrl) {
-    console.warn("[Paystack Webhook] Événement d'une autre application reçu mais aucune URL de relais n'est configurée pour cette référence (PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL ou PAYSTACK_IVOIRESOURCE_WEBHOOK_URL) — ignoré.");
-    return false;
+// Résultat d'un relais : « non configuré » est un choix d'exploitation (événement acquitté et
+// ignoré), « échec » est une vraie panne de livraison (Paystack doit renvoyer l'événement).
+type RelayOutcome = "relayed" | "not_configured" | "failed";
+
+// `target.app` et `target.envName` ne servent qu'aux journaux : ils disent quelle application
+// était visée et quelle variable manque, sans journaliser la référence elle-même.
+async function relayForeignPaystackEvent(
+  req: express.Request,
+  target: { url: string; envName: string; app: string }
+): Promise<RelayOutcome> {
+  if (!target.url) {
+    console.warn(`[Paystack Webhook] Événement pour ${target.app} acquitté sans relais : ${target.envName} n'est pas configurée.`);
+    return "not_configured";
   }
   try {
     const signature = req.headers["x-paystack-signature"];
-    const relayRes = await fetch(targetUrl, {
+    const relayRes = await fetch(target.url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         ...(signature ? { "x-paystack-signature": String(signature) } : {})
       },
-      body: (req as any).rawBody ?? JSON.stringify(req.body || {})
+      body: (req as any).rawBody ?? JSON.stringify(req.body || {}),
+      // 8 s : réponse garantie avant la coupure de la fonction Vercel (~10 s), qui sinon tomberait
+      // sans aucun journal. Si le destinataire finit malgré tout son traitement, le renvoi de
+      // Paystack est sans effet : IvoireSource et l'application historique sont idempotents.
+      signal: AbortSignal.timeout(8000)
     });
-    return relayRes.ok;
+    if (!relayRes.ok) {
+      console.error(`[Paystack Webhook] Relais vers ${target.app} refusé : HTTP ${relayRes.status}.`);
+      return "failed";
+    }
+    return "relayed";
   } catch (err: any) {
-    console.error("[Paystack Webhook] Échec du relais vers l'autre application:", err.message);
-    return false;
+    console.error(`[Paystack Webhook] Échec du relais vers ${target.app} :`, err.message);
+    return "failed";
   }
 }
 
@@ -61,9 +78,14 @@ router.post("/api/webhooks/paystack", async (req: express.Request, res: express.
   if (rawReference && !rawReference.startsWith("ORD-")) {
     // IvoireSource (références "IVS-") a sa propre destination ; toute autre référence étrangère
     // continue d'aller vers l'application historique (inchangé).
-    const target = rawReference.startsWith("IVS-") ? PAYSTACK_IVOIRESOURCE_WEBHOOK_URL : PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL;
-    const relayed = await relayForeignPaystackEvent(req, target);
-    return res.status(relayed ? 200 : 502).json({ status: relayed ? "success" : "error" });
+    const target = rawReference.startsWith("IVS-")
+      ? { url: PAYSTACK_IVOIRESOURCE_WEBHOOK_URL, envName: "PAYSTACK_IVOIRESOURCE_WEBHOOK_URL", app: "IvoireSource" }
+      : { url: PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL, envName: "PAYSTACK_FOREIGN_WEBHOOK_FORWARD_URL", app: "l'application historique" };
+    const outcome = await relayForeignPaystackEvent(req, target);
+    // Seul un vrai échec de livraison renvoie 502 (Paystack réessaiera) ; une destination non
+    // configurée est acquittée pour ne pas encombrer de renvois l'URL partagée avec les ordres ORD-.
+    if (outcome === "failed") return res.status(502).json({ status: "error" });
+    return res.status(200).json({ status: outcome === "relayed" ? "success" : "ignored" });
   }
 
   const reference = rawReference ? normalizeReferenceIdentifier(rawReference) : null;
