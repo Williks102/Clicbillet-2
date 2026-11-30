@@ -605,19 +605,35 @@ router.post("/api/auth/refresh", async (req: express.Request, res: express.Respo
   }
 });
 
-// Déconnexion : révoque la session côté Supabase (best-effort) puis efface les cookies.
-// Auparavant purement client (localStorage.removeItem), ce qui laissait le refresh token
-// valide côté Supabase même après une "déconnexion" — un jeton volé avant la déconnexion
-// restait utilisable indéfiniment jusqu'à expiration naturelle.
+// Session Supabase ouverte par signInWithIdToken mais refusée ensuite (compte verrouillé,
+// conflit d'e-mail) : elle n'est jamais remise au client ; on la ferme quand même, en portée
+// « local » pour ne pas déconnecter les autres appareils du titulaire. Best-effort.
+async function revokeUnusedSession(accessToken: string): Promise<void> {
+  if (!supabaseAdmin) return;
+  try {
+    await supabaseAdmin.auth.admin.signOut(accessToken, "local");
+  } catch (err: any) {
+    console.warn("[Google Login] Révocation de la session refusée impossible :", err.message);
+  }
+}
+
 // Connexion avec Google pour l'app mobile native. La bibliothèque Google Sign-In du téléphone
 // rend un ID token signé par Google ; Supabase Auth en vérifie la signature et l'audience
 // (les ID client doivent figurer dans Authentication > Providers > Google > Authorized Client IDs),
 // c'est donc lui — pas ce code — qui décide de la validité du jeton.
 //
-// Mêmes garde-fous que /api/auth/login : rate limit, double authentification (un compte
-// organisateur lié à Google ne doit pas contourner son second facteur), profil jamais créé
-// avec un autre rôle que "client". L'e-mail Google doit être vérifié : sans cela, on ne lie
-// jamais la session à un compte portant la même adresse.
+// Garde-fous réellement appliqués ici (Supabase uniquement : pas de repli db.json) :
+//   - rate limit (loginRateLimiter) ;
+//   - e-mail Google vérifié obligatoire ;
+//   - verrouillage par compte : un compte verrouillé (users.locked_until, cf. /api/auth/login)
+//     reste refusé via Google tant que le verrou court. Le compteur d'échecs, lui, n'est ni
+//     incrémenté ni remis à zéro : il ne concerne que les essais de mot de passe ;
+//   - double authentification (MFA) : un compte organisateur lié à Google ne contourne pas
+//     son second facteur ;
+//   - profil créé uniquement avec le rôle "client" ;
+//   - jamais de rattachement automatique à un profil existant sous un autre identifiant : une
+//     adresse déjà inscrite avec un autre compte renvoie 409 (le titulaire se connecte avec son
+//     mot de passe), pour qu'une identité Google ne puisse pas prendre la place d'un compte.
 router.post("/api/auth/google", loginRateLimiter, async (req: express.Request, res: express.Response) => {
   const { idToken } = req.body || {};
   if (typeof idToken !== "string" || idToken.length < 20 || idToken.length > 4096) {
@@ -645,6 +661,38 @@ router.post("/api/auth/google", loginRateLimiter, async (req: express.Request, r
       return res.status(401).json({ error: "L'adresse e-mail de ce compte Google n'est pas vérifiée." });
     }
 
+    let { data: profile } = await supabase
+      .from("users")
+      .select("*")
+      .eq("id", authUser.id)
+      .maybeSingle();
+
+    // Profil existant sous la même adresse mais un AUTRE identifiant : on ne rattache pas
+    // (voir en-tête), on refuse proprement au lieu de laisser l'unicité de l'e-mail échouer en 500.
+    let sameEmailRow: { id: string; locked_until: string | null } | null = null;
+    if (!profile) {
+      const { data: byEmail } = await supabase
+        .from("users")
+        .select("id, locked_until")
+        .eq("email", email)
+        .maybeSingle();
+      sameEmailRow = byEmail ?? null;
+    }
+
+    // Compte verrouillé (cf. /api/auth/login) : refus AVANT toute pose de cookie.
+    const lockedUntil = profile?.locked_until ?? sameEmailRow?.locked_until;
+    if (lockedUntil && new Date(lockedUntil) > new Date()) {
+      await revokeUnusedSession(authData.session.access_token);
+      return res.status(429).json({ error: "Trop de tentatives échouées pour ce compte. Réessayez plus tard ou réinitialisez votre mot de passe." });
+    }
+
+    const emailConflict = { error: "Un compte existe déjà avec cette adresse. Connectez-vous avec votre mot de passe." };
+    if (!profile && sameEmailRow && sameEmailRow.id !== authUser.id) {
+      await revokeUnusedSession(authData.session.access_token);
+      return res.status(409).json(emailConflict);
+    }
+
+    // Double authentification : APRÈS le verrouillage et le conflit d'e-mail, jamais avant.
     const { data: aalData } = await authClient.auth.mfa.getAuthenticatorAssuranceLevel();
     if (aalData && aalData.nextLevel === "aal2" && aalData.currentLevel !== "aal2") {
       setMfaPendingCookies(res, {
@@ -653,12 +701,6 @@ router.post("/api/auth/google", loginRateLimiter, async (req: express.Request, r
       });
       return res.json({ mfaRequired: true });
     }
-
-    let { data: profile } = await supabase
-      .from("users")
-      .select("*")
-      .eq("id", authUser.id)
-      .maybeSingle();
 
     if (!profile) {
       const googleName = String(authUser.user_metadata?.full_name || authUser.user_metadata?.name || email.split("@")[0]).slice(0, 100);
@@ -674,6 +716,11 @@ router.post("/api/auth/google", loginRateLimiter, async (req: express.Request, r
         .select()
         .single();
       if (createError || !newProfile) {
+        // 23505 = violation d'unicité : une inscription concurrente avec la même adresse vient de passer.
+        if ((createError as any)?.code === "23505") {
+          await revokeUnusedSession(authData.session.access_token);
+          return res.status(409).json(emailConflict);
+        }
         console.error("[Google Login] Création du profil impossible :", createError?.message);
         return res.status(500).json({ error: "Impossible de créer votre profil. Réessayez." });
       }
@@ -697,6 +744,10 @@ router.post("/api/auth/google", loginRateLimiter, async (req: express.Request, r
   }
 });
 
+// Déconnexion : révoque la session côté Supabase (best-effort) puis efface les cookies.
+// Auparavant purement client (localStorage.removeItem), ce qui laissait le refresh token
+// valide côté Supabase même après une "déconnexion" — un jeton volé avant la déconnexion
+// restait utilisable indéfiniment jusqu'à expiration naturelle.
 router.post("/api/auth/logout", async (req: express.Request, res: express.Response) => {
   const accessToken = req.cookies?.[SESSION_ACCESS_COOKIE];
   if (isSupabaseEnabled && supabaseAdmin && accessToken && !accessToken.startsWith("local-")) {

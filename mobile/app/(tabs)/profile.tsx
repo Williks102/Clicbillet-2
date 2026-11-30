@@ -1,4 +1,4 @@
-import { StyleSheet, Text, View } from "react-native";
+import { Alert, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { appVersion } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
@@ -29,7 +29,16 @@ export default function Profile() {
             />
           )}
           <Button title="Espace prestataire" variant="ghost" onPress={() => router.push({ pathname: "/web", params: { path: "/prestataire", title: "Prestataire" } })} />
-          <Button title="Se déconnecter" onPress={logout} />
+          <Button
+            title="Se déconnecter"
+            onPress={async () => {
+              try {
+                await logout();
+              } catch (e: any) {
+                Alert.alert("Déconnexion", e?.message || "Déconnexion impossible.");
+              }
+            }}
+          />
         </>
       ) : null}
       <Text style={s.replay} onPress={async () => { await resetOnboarding(); router.replace("/onboarding"); }}>Revoir la présentation</Text>

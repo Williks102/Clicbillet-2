@@ -75,17 +75,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return "ok";
   }, [refreshUser]);
 
+  // La session ne se ferme dans l'app que si le serveur a bien révoqué la sienne : hors ligne,
+  // on garde l'utilisateur connecté et on remonte l'erreur (sinon le cookie httpOnly resterait
+  // valide et l'app le reconnecterait toute seule au lancement suivant).
   const logout = useCallback(async () => {
     try {
       await post("/api/auth/logout");
-    } finally {
-      setUser(null);
-      if (GOOGLE_WEB_CLIENT_ID) {
-        try {
-          require("@react-native-google-signin/google-signin").GoogleSignin.signOut();
-        } catch {
-          // sans conséquence : la session ClicBillet est déjà fermée
-        }
+    } catch {
+      throw new Error("Déconnexion impossible : vérifiez votre connexion et réessayez.");
+    }
+    setUser(null);
+    if (GOOGLE_WEB_CLIENT_ID) {
+      try {
+        const { GoogleSignin } = require("@react-native-google-signin/google-signin");
+        await GoogleSignin.signOut();
+      } catch {
+        // sans conséquence : la session ClicBillet est déjà fermée
       }
     }
   }, []);
