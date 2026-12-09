@@ -48,6 +48,8 @@ export default function AuthPage({ onSuccess, onCancel, initialResetToken, initi
   // /api/auth/login qui renvoie mfaRequired:true au lieu d'ouvrir directement la session).
   const [mfaRequired, setMfaRequired] = useState(false);
   const [mfaCode, setMfaCode] = useState("");
+  // Message affiché sur l'écran de connexion après une réinitialisation de mot de passe.
+  const [notice, setNotice] = useState<string | null>(null);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -102,6 +104,17 @@ export default function AuthPage({ onSuccess, onCancel, initialResetToken, initi
       // (5 min) attend la vérification du code — cf. /api/auth/mfa/login-verify.
       if (mode === "login" && data.mfaRequired) {
         setMfaRequired(true);
+        return;
+      }
+
+      // Réinitialisation : le serveur n'ouvre pas de session (compte avec double authentification,
+      // ou session non garantie sûre). Le mot de passe est bien changé : on renvoie vers la
+      // connexion, qui demandera le code si besoin.
+      if (mode === "reset" && data.requiresLogin) {
+        setPassword("");
+        setConfirmPassword("");
+        setNotice("Mot de passe modifié. Connectez-vous avec votre nouveau mot de passe.");
+        setMode("login");
         return;
       }
 
@@ -194,6 +207,12 @@ export default function AuthPage({ onSuccess, onCancel, initialResetToken, initi
           <h2 className="mt-4 text-xl font-black text-gray-900">{titles[mode]}</h2>
           <p className="mt-1.5 text-xs text-gray-500">{subtitles[mode]}</p>
         </div>
+
+        {notice && !error && (
+          <div className="mb-5 rounded-lg bg-green-50 p-3.5 text-xs font-semibold text-green-700 border border-green-100" id="auth-notice-alert">
+            {notice}
+          </div>
+        )}
 
         {error && (
           <div className="mb-5 rounded-lg bg-red-50 p-3.5 text-xs font-semibold text-red-600 border border-red-100" id="auth-error-alert">

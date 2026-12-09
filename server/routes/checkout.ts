@@ -14,7 +14,7 @@ import { isSupabaseEnabled, supabase, isProduction } from "../lib/config.js";
 import { getDB, saveDB } from "../lib/db.js";
 import { requireAuth, optionalAuth } from "../lib/auth.js";
 import { validateCheckout } from "../lib/validators.js";
-import { refusFenetreDeVente } from "../lib/ticketTypes.js";
+import { refusFenetreDeVente, refusTarifInconnu, cleDuTarif } from "../lib/ticketTypes.js";
 import { runInBackground, isEventPast, generateTicketQrCode } from "../lib/utils.js";
 import { sendOrganizerSaleEmail, sendTicketEmail } from "../lib/email.js";
 import { checkoutRateLimiter } from "../lib/rateLimiters.js";
@@ -149,6 +149,10 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
       // réservation : un tarif fermé ne doit pas entamer le compteur, sinon il faudrait
       // rendre les places aussitôt. Le sélecteur de la page événement grise déjà ces tarifs,
       // mais lui seul ne protège rien — un appel direct à /api/checkout le contourne.
+      const refusTarif = refusTarifInconnu(event.ticket_types, items);
+      if (refusTarif) {
+        return res.status(400).json({ error: refusTarif });
+      }
       const refusFenetre = refusFenetreDeVente(event.ticket_types, items);
       if (refusFenetre) {
         return res.status(400).json({ error: refusFenetre });
@@ -228,7 +232,7 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
       const ticketRows: any[] = [];
       let unitIdx = 0;
       for (const item of items) {
-        const selectedTier = ticketTypes.find((t: any) => typeof t.name === "string" && t.name.toLowerCase() === item.tier);
+        const selectedTier = ticketTypes.find((t: any) => typeof t.name === "string" && cleDuTarif(t.name) === item.tier);
         const unitPrice = selectedTier ? Number(selectedTier.price) : Number(event.price);
         totalPrice += unitPrice * item.quantity;
         for (let u = 0; u < item.quantity; u++) {
@@ -376,6 +380,10 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
     return res.status(400).json({ error: "Désolé, il n'y a plus assez de places disponibles." });
   }
 
+  const refusTarifLocal = refusTarifInconnu(event.ticketTypes, items);
+  if (refusTarifLocal) {
+    return res.status(400).json({ error: refusTarifLocal });
+  }
   const refusFenetreLocal = refusFenetreDeVente(event.ticketTypes, items);
   if (refusFenetreLocal) {
     return res.status(400).json({ error: refusFenetreLocal });
@@ -388,7 +396,7 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
   const newTickets: any[] = [];
   let unitIdx = 0;
   for (const item of items) {
-    const selectedTier = ticketTypes.find((t: any) => typeof t.name === "string" && t.name.toLowerCase() === item.tier);
+    const selectedTier = ticketTypes.find((t: any) => typeof t.name === "string" && cleDuTarif(t.name) === item.tier);
     const unitPrice = selectedTier ? Number(selectedTier.price) : Number(event.price);
     totalPrice += unitPrice * item.quantity;
     for (let u = 0; u < item.quantity; u++) {

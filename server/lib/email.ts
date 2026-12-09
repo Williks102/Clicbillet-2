@@ -207,6 +207,29 @@ export async function sendPasswordResetEmail(user: { email: string; name: string
   });
 }
 
+// --- Mot de passe modifié ---
+// Envoyé après une réinitialisation aboutie. C'est le seul signal que reçoit le titulaire si
+// quelqu'un d'autre a pris la main sur sa boîte e-mail : sans lui, la prise de contrôle serait
+// silencieuse. Le nom vient de la base (saisi à l'inscription), donc échappé.
+export function buildPasswordChangedHtml(name: string, loginUrl: string): string {
+  const nom = String(name || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] as string));
+  return emailLayout("Votre mot de passe a été modifié", `
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${nom},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Le mot de passe de votre compte ClicBillet vient d'être réinitialisé, et les autres appareils connectés ont été déconnectés.</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;"><strong>Si c'est vous</strong>, il n'y a rien à faire.</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;"><strong>Si ce n'est pas vous</strong>, quelqu'un a accès à votre boîte e-mail : sécurisez-la d'abord, puis réinitialisez de nouveau votre mot de passe et contactez-nous sans attendre.</p>
+    <p>${ctaButton("Accéder à mon compte", loginUrl)}</p>
+  `);
+}
+
+export async function sendPasswordChangedEmail(user: { email: string; name: string }): Promise<void> {
+  await sendEmail({
+    to: user.email,
+    subject: "Votre mot de passe ClicBillet a été modifié",
+    html: buildPasswordChangedHtml(user.name, `${APP_ORIGIN}/connexion`)
+  });
+}
+
 // --- Tentative d'inscription sur une adresse déjà enregistrée ---
 // Envoyé au titulaire du compte existant quand quelqu'un relance une inscription avec son
 // adresse. C'est la contrepartie de la réponse générique du serveur (qui ne dit plus « cet
