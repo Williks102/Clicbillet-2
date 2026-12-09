@@ -1,0 +1,51 @@
+# Planificateur des tâches de maintenance (libération du stock des paniers non payés, purge,
+# envoi différé des e-mails). Vercel Cron n'est pas utilisé ici (cf. .env.example) : sans un
+# planificateur externe, le stock retenu par des paniers abandonnés ne revient jamais.
+#
+# Ce workflow est un filet de sécurité reposant sur GitHub, qui prévient par e-mail quand un
+# run échoue — contrairement à un planificateur muet. Il ne remplace pas cron-job.org si vous
+# l'utilisez déjà : les deux peuvent coexister, les routes sont idempotentes.
+#
+# À configurer une fois (Settings > Secrets and variables > Actions) :
+#   CRON_SECRET : la même valeur que la variable d'environnement CRON_SECRET du déploiement
+#   APP_URL     : l'adresse de production, sans slash final (ex. https://www.clicbillet.com)
+# Tant que ces deux secrets sont absents, le workflow se contente de le signaler et réussit.
+#
+# Note : GitHub peut retarder une exécution planifiée de plusieurs minutes aux heures chargées.
+# L'expiration est de toute façon relancée à la demande par le tunnel d'achat quand des places
+# manquent (server/lib/pendingExpiry.ts) ; ce planificateur règle le reste.
+name: Maintenance planifiée
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  maintenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Appeler les routes de maintenance
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          APP_URL: ${{ secrets.APP_URL }}
+        run: |
+          if [ -z "$CRON_SECRET" ] || [ -z "$APP_URL" ]; then
+            echo "::warning::Secrets CRON_SECRET / APP_URL absents : maintenance non appelée. Voir l'en-tête du workflow."
+            exit 0
+          fi
+          for route in expire-pending-tickets drain-emails; do
+            code=$(curl -sS -o /tmp/reponse.txt -w "%{http_code}" --max-time 60 \
+              -H "Authorization: Bearer ${CRON_SECRET}" \
+              "${APP_URL%/}/api/cron/${route}") || code="000"
+            echo "${route} -> HTTP ${code}"
+            if [ "$code" != "200" ]; then
+              echo "::error::${route} a répondu ${code}"
+              cat /tmp/reponse.txt || true
+              failed=1
+            fi
+          done
+          exit ${failed:-0}
