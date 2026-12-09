@@ -1,11 +1,14 @@
 import express from "express";
-import { isSupabaseEnabled, supabase, isProduction } from "./config.js";
+import { isSupabaseEnabled, supabase, isProduction, ADMIN_REQUIRE_MFA } from "./config.js";
 import { getDB } from "./db.js";
 
 export interface AuthUser {
   id: string;
   email: string;
   role: string;
+  // Niveau d'assurance de la session ("aal1" = mot de passe seul, "aal2" = second facteur
+  // vérifié). Absent pour les sessions locales de développement.
+  aal?: string;
 }
 
 declare global {
@@ -93,6 +96,17 @@ function getSessionTokenFromCookie(req: express.Request): string | null {
   return typeof token === "string" && token ? token : null;
 }
 
+// Niveau d'assurance porté par le jeton. À n'appeler que sur un jeton DÉJÀ validé par
+// auth.getUser() (signature vérifiée par Supabase) : on se contente d'en lire la charge utile.
+export function niveauAssuranceDuJeton(token: string): string | undefined {
+  try {
+    const charge = JSON.parse(Buffer.from(token.split(".")[1] || "", "base64url").toString("utf8"));
+    return typeof charge?.aal === "string" ? charge.aal : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function getAuthenticatedUser(req: express.Request): Promise<AuthUser | null> {
   const token = getSessionTokenFromCookie(req);
   if (!token) return null;
@@ -142,7 +156,8 @@ export async function getAuthenticatedUser(req: express.Request): Promise<AuthUs
       return {
         id: profile.id,
         email: profile.email,
-        role: profile.role
+        role: profile.role,
+        aal: niveauAssuranceDuJeton(token)
       };
     } catch (err: any) {
       console.warn("[Auth] Échec de vérification du token Supabase:", err.message);
@@ -180,5 +195,25 @@ export function requireRole(...allowedRoles: string[]) {
     }
     next();
   };
+}
+
+// L'administration exige une session de niveau AAL2 (second facteur vérifié), pas seulement un
+// mot de passe. Un compte admin peut valider des paiements, supprimer des comptes, changer des
+// rôles et marquer des retraits « versés » : c'est le compte dont la prise vaut tout le reste.
+//
+// Contrôle porté par la SESSION, pas par un drapeau du profil : une session ouverte avant
+// l'activation de la 2FA (ou après un reset de mot de passe, cf. /api/auth/reset-password) reste
+// AAL1 et est refusée tant que le code TOTP n'a pas été saisi.
+//
+// À placer APRÈS requireAuth + requireRole("admin"). L'enrôlement lui-même (/api/auth/mfa/*)
+// n'est volontairement pas derrière ce garde : un admin sans TOTP doit pouvoir l'activer.
+export function requireAdminMfa(req: express.Request, res: express.Response, next: express.NextFunction) {
+  // Sans Supabase (développement local sur db.json), il n'existe pas de second facteur.
+  if (!isSupabaseEnabled || !ADMIN_REQUIRE_MFA) return next();
+  if (req.user?.aal === "aal2") return next();
+  return res.status(403).json({
+    error: "La double authentification est obligatoire pour accéder à l'administration. Activez-la dans votre profil, puis reconnectez-vous.",
+    code: "mfa-required"
+  });
 }
 

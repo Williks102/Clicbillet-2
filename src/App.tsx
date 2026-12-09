@@ -661,7 +661,7 @@ export default function App() {
               )}
 
               {activeTab === "admin-dashboard" && user && user.role === "admin" && (
-                <AdminDashboard user={user} />
+                <AdminDashboard user={user} onOpenProfile={() => setActiveTab("profile")} />
               )}
 
               {/* L'admin a aussi accès au contrôle d'accès : POST /api/verify-ticket l'autorise
