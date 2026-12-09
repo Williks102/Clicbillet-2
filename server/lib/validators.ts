@@ -131,15 +131,18 @@ export function validerBanniere(banner: string): string | null {
   if (brut.startsWith("http://") || brut.startsWith("https://")) {
     return brut.length > 2048 ? "L'URL de l'affiche est trop longue." : null;
   }
+  // Borne de taille AVANT la regex : une data: URI de plusieurs Mo au charset base64 valide
+  // serait sinon scannée en entier (regex sur toute la chaîne) à chaque création/modification
+  // avant d'être rejetée. On écarte d'abord les gros payloads à moindre coût.
+  if (brut.length > MAX_LONGUEUR_BANNIERE) {
+    return "L'affiche est trop lourde. Choisissez une image plus légère.";
+  }
   const m = /^data:image\/([a-zA-Z0-9.+-]+);base64,[A-Za-z0-9+/=]+$/.exec(brut);
   if (!m) {
     return "L'affiche est invalide : importez une image (PNG, JPG, WEBP, GIF, AVIF) ou donnez une adresse http(s) directe.";
   }
   if (!TYPES_IMAGE_BANNIERE.has(m[1].toLowerCase())) {
     return "Ce format d'affiche n'est pas autorisé (le SVG notamment est refusé). Utilisez un PNG, JPG, WEBP, GIF ou AVIF.";
-  }
-  if (brut.length > MAX_LONGUEUR_BANNIERE) {
-    return "L'affiche est trop lourde. Choisissez une image plus légère.";
   }
   return null;
 }
