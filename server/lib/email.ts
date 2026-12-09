@@ -552,11 +552,23 @@ export async function sendAdminNewOrganizerEmail(user: { name: string; email: st
 }
 
 // --- Admin : nouvelle demande de retrait ---
-export function buildAdminPayoutRequestHtml(organizerName: string, payout: any): string {
-  const details = infoCard([
+// "destination" dit si les coordonnées de versement sont celles déjà utilisées : un retrait vers
+// un numéro INCONNU est le signe typique d'un compte organisateur pris, c'est donc ce que l'admin
+// doit voir avant de payer — sans avoir à comparer lui-même à l'historique.
+export type DestinationRetrait = "habituelle" | "nouvelle" | "premiere";
+
+export function buildAdminPayoutRequestHtml(organizerName: string, payout: any, destination?: DestinationRetrait): string {
+  const libellesDestination: Record<DestinationRetrait, string> = {
+    habituelle: "Identique aux retraits précédents",
+    nouvelle: "⚠ NOUVELLE destination — à vérifier avant tout versement",
+    premiere: "Première demande de retrait de ce compte",
+  };
+  const rows = [
     { label: "Méthode", value: h(payout.method) },
-    { label: "Montant", value: formatXOF(payout.amount) }
-  ], true);
+    { label: "Montant", value: formatXOF(payout.amount) },
+  ];
+  if (destination) rows.splice(1, 0, { label: "Destination", value: libellesDestination[destination] });
+  const details = infoCard(rows, true);
   return emailLayout("Nouvelle demande de retrait", `
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">L'organisateur <strong>${h(organizerName)}</strong> a soumis une nouvelle demande de retrait :</p>
     ${details}
@@ -564,11 +576,44 @@ export function buildAdminPayoutRequestHtml(organizerName: string, payout: any):
   `);
 }
 
-export async function sendAdminPayoutRequestEmail(organizerName: string, payout: any): Promise<void> {
+export async function sendAdminPayoutRequestEmail(organizerName: string, payout: any, destination?: DestinationRetrait): Promise<void> {
   await sendEmail({
     to: ADMIN_NOTIFICATION_EMAIL,
-    subject: `Nouvelle demande de retrait de ${organizerName}`,
-    html: buildAdminPayoutRequestHtml(organizerName, payout)
+    subject: `${destination === "nouvelle" ? "⚠ Nouvelle destination — " : ""}Nouvelle demande de retrait de ${organizerName}`,
+    html: buildAdminPayoutRequestHtml(organizerName, payout, destination)
+  });
+}
+
+// --- Organisateur : accusé de réception d'une demande de retrait ---
+// Seul signal reçu par le titulaire si quelqu'un d'autre a demandé un retrait depuis son compte.
+// La destination est masquée (derniers caractères seulement) : un e-mail n'est pas un coffre.
+export function masquerDestination(details: string): string {
+  const brut = String(details || "").replace(/\s+/g, "");
+  if (brut.length <= 4) return "••••";
+  return `••••${brut.slice(-4)}`;
+}
+
+export function buildOrganizerPayoutRequestedHtml(name: string, payout: { amount: number; method: string }, destinationMasquee: string, loginUrl: string): string {
+  const details = infoCard([
+    { label: "Montant", value: formatXOF(payout.amount) },
+    { label: "Méthode", value: h(payout.method) },
+    { label: "Destination", value: h(destinationMasquee) },
+  ], true);
+  return emailLayout("Demande de retrait enregistrée", `
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(name)},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">Une demande de retrait vient d'être faite depuis votre compte :</p>
+    ${details}
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;"><strong>Si c'est vous</strong>, il n'y a rien à faire : elle sera traitée par notre équipe.</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;"><strong>Si ce n'est pas vous</strong>, changez immédiatement votre mot de passe et contactez-nous avant tout versement.</p>
+    <p>${ctaButton("Accéder à mon compte", loginUrl)}</p>
+  `);
+}
+
+export async function sendOrganizerPayoutRequestedEmail(user: { email: string; name: string }, payout: { amount: number; method: string }, destinationMasquee: string): Promise<void> {
+  await sendEmail({
+    to: user.email,
+    subject: "Demande de retrait enregistrée sur votre compte ClicBillet",
+    html: buildOrganizerPayoutRequestedHtml(user.name, payout, destinationMasquee, `${APP_ORIGIN}/connexion`)
   });
 }
 

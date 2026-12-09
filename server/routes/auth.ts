@@ -5,7 +5,7 @@ import { isSupabaseEnabled, supabase, supabaseAdmin, createEphemeralAuthClient, 
 import { getDB, saveDB } from "../lib/db.js";
 import { runInBackground } from "../lib/utils.js";
 import { sendWelcomeEmail, sendAdminNewOrganizerEmail, sendPasswordResetEmail, sendPasswordChangedEmail, sendExistingAccountNoticeEmail } from "../lib/email.js";
-import { registerRateLimiter, loginRateLimiter, resetPasswordRateLimiter, mfaVerifyRateLimiter, forgotPasswordRateLimiter, resendConfirmationRateLimiter } from "../lib/rateLimiters.js";
+import { registerRateLimiter, loginRateLimiter, resetPasswordRateLimiter, mfaVerifyRateLimiter, forgotPasswordRateLimiter, resendConfirmationRateLimiter, quotaDisponible } from "../lib/rateLimiters.js";
 import { validateRegister, validateLogin, validateForgotPassword, validateResetPassword } from "../lib/validators.js";
 import {
   requireAuth, requireRole,
@@ -1051,10 +1051,21 @@ router.post("/api/auth/mfa/login-verify", mfaVerifyRateLimiter, async (req: expr
 
   try {
     const client = createEphemeralAuthClient();
-    const { error: setErr } = await client.auth.setSession({ access_token: pendingAccess, refresh_token: pendingRefresh });
+    const { data: pendingSession, error: setErr } = await client.auth.setSession({ access_token: pendingAccess, refresh_token: pendingRefresh });
     if (setErr) {
       clearMfaPendingCookies(res);
       return res.status(401).json({ error: "Session expirée, reconnectez-vous." });
+    }
+
+    // Plafond PAR COMPTE, en plus du plafond par IP (mfaVerifyRateLimiter). Un code TOTP a un
+    // million de valeurs : à 10 essais par IP, un attaquant qui change d'IP (VPN, proxies) n'est
+    // jamais ralenti. L'identifiant vient de la session que Supabase vient de valider, pas du
+    // cookie brut : on ne peut donc pas faire compter les essais sur le compte d'un autre.
+    // Au-delà, la session en attente est détruite : il faut refaire un login complet.
+    const compteVerifie = pendingSession?.user?.id;
+    if (compteVerifie && !(await quotaDisponible(`mfa-account:${compteVerifie}`, 8, 15 * 60))) {
+      clearMfaPendingCookies(res);
+      return res.status(429).json({ error: "Trop de tentatives de vérification sur ce compte. Réessayez dans quelques minutes." });
     }
 
     const { data: factors, error: factorsErr } = await client.auth.mfa.listFactors();

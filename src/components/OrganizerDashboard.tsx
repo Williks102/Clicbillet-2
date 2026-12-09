@@ -259,6 +259,8 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
   const [payoutAmount, setPayoutAmount] = useState("");
   const [payoutMethod, setPayoutMethod] = useState("Wave");
   const [payoutDetails, setPayoutDetails] = useState("");
+  // Confirmation d'identité exigée par le serveur pour toute demande de retrait.
+  const [payoutPassword, setPayoutPassword] = useState("");
   const [submittingPayout, setSubmittingPayout] = useState(false);
 
   // Page publique organisateur (alias + bio)
@@ -593,14 +595,17 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
       const resp = await authFetch("/api/organizer/payouts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ organizerId: user.id, amount: payoutAmount, method: payoutMethod, details: payoutDetails })
+        body: JSON.stringify({ organizerId: user.id, amount: payoutAmount, method: payoutMethod, details: payoutDetails, password: payoutPassword })
       });
-      if (!resp.ok) throw new Error("Erreur de demande.");
-      
-      const newPayout = await resp.json();
-      setPayouts([newPayout.payout, ...payouts]);
+      const body = await resp.json().catch(() => ({}));
+      // Le message du serveur (mot de passe incorrect, demande déjà en cours…) est celui qui
+      // aide l'organisateur : on l'affiche plutôt qu'un « Erreur de demande » générique.
+      if (!resp.ok) throw new Error(body.error || "Erreur de demande.");
+
+      setPayouts([body.payout, ...payouts]);
       setPayoutAmount("");
       setPayoutDetails("");
+      setPayoutPassword("");
       alert("Demande de retrait effectuée ! Elle sera traitée par l'administration.");
     } catch(err: any) { alert(err.message); }
     finally { setSubmittingPayout(false); }
@@ -2172,9 +2177,22 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
                     placeholder="Numéro ou détails..."
                   />
                 </div>
+                <div>
+                  <label className="text-xs font-bold text-gray-700">Confirmez votre mot de passe</label>
+                  <input
+                    type="password"
+                    value={payoutPassword}
+                    onChange={(e) => setPayoutPassword(e.target.value)}
+                    required
+                    autoComplete="current-password"
+                    className="w-full mt-1 border border-gray-200 rounded-xl px-3 py-2 text-xs"
+                    placeholder="Mot de passe de votre compte"
+                  />
+                  <p className="mt-1 text-[10px] text-gray-400">Exigé pour protéger vos fonds contre une session ouverte par quelqu'un d'autre.</p>
+                </div>
                 <button
                   type="submit"
-                  disabled={submittingPayout || !payoutAmount || Number(payoutAmount) <= 0 || Number(payoutAmount) > (stats?.totalRevenue || 0)}
+                  disabled={submittingPayout || !payoutPassword || !payoutAmount || Number(payoutAmount) <= 0 || Number(payoutAmount) > (stats?.totalRevenue || 0)}
                   className="w-full py-2.5 rounded-xl bg-orange-600 text-white font-black text-xs disabled:bg-gray-300 transition-all"
                 >
                   {submittingPayout ? "Demande en cours..." : "Demander un retrait"}

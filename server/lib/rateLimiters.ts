@@ -74,6 +74,29 @@ export function makeSharedRateLimiter(name: string, max: number, windowMs: numbe
   };
 }
 
+// Quota à compteur partagé indexé sur une clé QUELCONQUE (compte, adresse e-mail…), par opposition
+// aux limiteurs ci-dessus qui comptent par IP. Un attaquant qui change d'IP (VPN, proxies) repart à
+// zéro sur un compteur par IP ; un compteur par cible, lui, ne se réinitialise pas.
+//
+// Renvoie true tant que le quota n'est pas épuisé. Comme les limiteurs par IP, il laisse passer si
+// le comptage est indisponible (une base qui hoquette ne doit pas bloquer tout le monde).
+export async function quotaDisponible(cle: string, max: number, fenetreSecondes: number): Promise<boolean> {
+  if (!isSupabaseEnabled || !supabase) return true;
+  try {
+    const { data, error } = await supabase.rpc("rate_limit_check", {
+      p_key: cle,
+      p_max: max,
+      p_window_seconds: fenetreSecondes,
+    });
+    if (error) throw error;
+    const ligne = Array.isArray(data) ? data[0] : data;
+    return ligne?.allowed !== false;
+  } catch (err: any) {
+    console.warn(`[RateLimit] Quota "${cle.split(":")[0]}" indisponible (${err?.message}) : requête laissée passer.`);
+    return true;
+  }
+}
+
 // Une instance dédiée par route : une même instance express-rate-limit partagée entre
 // plusieurs routes compte les requêtes des DEUX routes dans le même compartiment par IP —
 // quelques tentatives d'inscription (typos d'email) pouvaient ainsi faire bloquer

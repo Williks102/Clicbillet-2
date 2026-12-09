@@ -1,14 +1,15 @@
 import crypto from "crypto";
 import express from "express";
-import { supabase } from "../lib/config.js";
+import { supabase, isProduction, createEphemeralAuthClient } from "../lib/config.js";
 import { getDB, saveDB } from "../lib/db.js";
 import { requireRole } from "../lib/auth.js";
 import { runInBackground } from "../lib/utils.js";
-import { sendAdminPayoutRequestEmail } from "../lib/email.js";
+import { sendAdminPayoutRequestEmail, sendOrganizerPayoutRequestedEmail, masquerDestination, type DestinationRetrait } from "../lib/email.js";
+import { quotaDisponible } from "../lib/rateLimiters.js";
 import { getDefaultCommissionRate, computeCommissionBreakdown, fetchRevenueAggregates, fetchReportStats, MAX_LIST_ROWS } from "../lib/commission.js";
 import { isPaidTicket } from "../lib/ticketPayment.js";
 import { validateOrganizerAlias, MAX_ORGANIZER_BIO_LENGTH } from "../lib/organizerAlias.js";
-import { encryptPayoutDetails } from "../lib/payoutEncryption.js";
+import { encryptPayoutDetails, decryptPayoutDetails } from "../lib/payoutEncryption.js";
 
 const router = express.Router();
 
@@ -272,7 +273,11 @@ async function getOrganizerAvailableBalance(organizerId: string): Promise<number
     .from("payouts")
     .select("amount")
     .eq("organizer_id", organizerId)
-    .in("status", ["paid", "pending"]);
+    // "completed" = versé (le vocabulaire d'admin.ts est pending/completed/rejected). Ce filtre
+    // listait « paid », un statut qui n'existe pas : un retrait marqué versé cessait d'être
+    // déduit, le solde se rétablissait en entier et le même argent pouvait être redemandé,
+    // encore et encore. « paid » reste accepté par prudence pour d'éventuelles lignes anciennes.
+    .in("status", ["pending", "completed", "paid"]);
   const alreadyRequested = (existingPayouts || []).reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0);
 
   return totalRevenue - alreadyRequested;
@@ -280,7 +285,7 @@ async function getOrganizerAvailableBalance(organizerId: string): Promise<number
 
 router.post("/api/organizer/payouts", requireRole("organizer", "admin"), async (req: express.Request, res: express.Response) => {
   const authUser = (req as any).user;
-  const { amount, method, details } = req.body;
+  const { amount, method, details, password } = req.body;
   const numericAmount = Number(amount);
   if (!Number.isFinite(numericAmount) || numericAmount <= 0 || !PAYOUT_METHODS.has(String(method))) {
     return res.status(400).json({ error: "Montant ou méthode de retrait invalide." });
@@ -295,6 +300,40 @@ router.post("/api/organizer/payouts", requireRole("organizer", "admin"), async (
     return res.status(403).json({ error: "Accès refusé : ressource d'un autre organisateur." });
   }
   const organizerId = requestedOrganizerId;
+
+  // Confirmation d'identité (Supabase) : une session volée, ou ouverte sur un poste laissé
+  // déverrouillé, ne doit pas suffire à envoyer l'argent d'un organisateur sur un numéro
+  // choisi par l'attaquant. Le mot de passe, lui, ne se vole pas avec un cookie. Compteur par
+  // COMPTE (pas par IP) : cette route serait sinon un oracle de mot de passe, sans plafond, pour
+  // quiconque tient une session.
+  if (supabase) {
+    if (typeof password !== "string" || !password) {
+      return res.status(400).json({ error: "Confirmez votre mot de passe pour demander un retrait.", code: "password-required" });
+    }
+    if (!(await quotaDisponible(`payout-auth:${authUser.id}`, 5, 15 * 60))) {
+      return res.status(429).json({ error: "Trop de tentatives de confirmation. Réessayez dans quelques minutes." });
+    }
+    const { error: passwordError } = await createEphemeralAuthClient().auth.signInWithPassword({
+      email: authUser.email,
+      password
+    });
+    if (passwordError) {
+      return res.status(403).json({ error: "Mot de passe incorrect. Si votre compte a été créé avec Google, définissez d'abord un mot de passe via « Mot de passe oublié ».", code: "password-invalid" });
+    }
+
+    // Une seule demande en attente à la fois. Sans cela, N requêtes simultanées lisaient toutes le
+    // solde complet avant qu'aucune ne soit écrite, et chacune passait : l'admin se retrouvait
+    // avec N demandes « valides » pour le même argent. Contrôle doublé d'un index unique en base
+    // (migrations/retraits-un-seul-en-attente.sql) qui, lui, tranche la course.
+    const { count: enAttente } = await supabase
+      .from("payouts")
+      .select("id", { count: "exact", head: true })
+      .eq("organizer_id", organizerId)
+      .eq("status", "pending");
+    if ((enAttente || 0) > 0) {
+      return res.status(409).json({ error: "Une demande de retrait est déjà en cours de traitement. Attendez qu'elle soit traitée avant d'en faire une nouvelle." });
+    }
+  }
 
   // Contrôle de solde réel (Supabase uniquement) : en repli db.json (dev local), il n'existe
   // pas de calcul de solde fiable équivalent, donc on n'applique pas ce contrôle plutôt que de
@@ -312,15 +351,48 @@ router.post("/api/organizer/payouts", requireRole("organizer", "admin"), async (
     requestDate: new Date().toISOString(), method, details: encryptPayoutDetails(details)
   };
 
+  // Destination comparée à l'historique AVANT l'insertion : l'admin doit voir tout de suite si
+  // l'argent part vers un numéro jamais utilisé par ce compte.
+  let destination: DestinationRetrait = "premiere";
+  if (supabase) {
+    try {
+      const { data: historique } = await supabase
+        .from("payouts")
+        .select("details")
+        .eq("organizer_id", organizerId)
+        .order("request_date", { ascending: false })
+        .limit(20);
+      const norm = (v: string) => String(v || "").replace(/\s+/g, "").toLowerCase();
+      if (historique && historique.length > 0) {
+        const connue = historique.some((p: any) => norm(decryptPayoutDetails(p.details)) === norm(details));
+        destination = connue ? "habituelle" : "nouvelle";
+      }
+    } catch (e: any) {
+      console.warn("[Payouts] Comparaison à l'historique impossible :", e.message);
+    }
+  }
+
   if (supabase) {
     try {
       const { error } = await supabase.from("payouts").insert({
         id: payout.id, organizer_id: payout.organizerId, amount: payout.amount,
         status: payout.status, request_date: payout.requestDate, method: payout.method, details: payout.details
       });
-      if (error) throw error;
+      if (error) {
+        // 23505 = index unique « un seul retrait en attente » : une autre requête a gagné la course.
+        if ((error as any).code === "23505") {
+          return res.status(409).json({ error: "Une demande de retrait est déjà en cours de traitement." });
+        }
+        throw error;
+      }
     } catch(e: any) {
-       console.warn("[Supabase Error] Payout insert, falling back to local file DB:", e.message);
+      // En production, ne jamais retomber sur db.json : fichier éphémère en serverless, la demande
+      // serait annoncée « enregistrée » à l'organisateur puis perdue. Mieux vaut un échec franc.
+      if (isProduction) {
+        console.error("[Supabase Error] Payout insert:", e.message);
+        return res.status(503).json({ error: "Impossible d'enregistrer la demande pour le moment. Réessayez dans quelques instants." });
+      }
+      console.warn("[Supabase Error] Payout insert, falling back to local file DB:", e.message);
     }
   }
   const db = getDB();
@@ -334,7 +406,12 @@ router.post("/api/organizer/payouts", requireRole("organizer", "admin"), async (
       const { data: organizerUser } = await supabase.from("users").select("name").eq("id", organizerId).maybeSingle();
       organizerName = organizerUser?.name;
     }
-    runInBackground(sendAdminPayoutRequestEmail(organizerName || organizerId, payout));
+    runInBackground(sendAdminPayoutRequestEmail(organizerName || organizerId, payout, supabase ? destination : undefined));
+    // Accusé au titulaire du compte, destination masquée : c'est son seul moyen de voir qu'un
+    // retrait a été demandé depuis chez lui s'il n'en est pas l'auteur.
+    if (authUser.email) {
+      runInBackground(sendOrganizerPayoutRequestedEmail({ email: authUser.email, name: organizerName || "" }, payout, masquerDestination(details)));
+    }
   } catch (e: any) {
     console.warn("[Email] Notification admin (demande de retrait) échouée :", e.message);
   }

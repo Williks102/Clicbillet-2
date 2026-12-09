@@ -1555,3 +1555,14 @@ CREATE INDEX IF NOT EXISTS idx_admin_audit_log_actor ON public.admin_audit_log (
 ALTER TABLE public.admin_audit_log ENABLE ROW LEVEL SECURITY;
 -- Aucune policy anon/authenticated : alimentée et lue exclusivement par le backend (service_role).
 -- Un journal que l'intéressé pourrait modifier ou effacer ne prouverait rien.
+
+-- ==========================================
+-- 33. UN SEUL RETRAIT EN ATTENTE PAR ORGANISATEUR
+-- ==========================================
+-- Un seul retrait « pending » par organisateur : c'est la base, pas le code, qui tranche la course
+-- entre deux demandes simultanées (le contrôle applicatif seul lit puis écrit, sans verrou).
+-- À jouer une fois dans le SQL Editor Supabase. S'il échoue sur « duplicate key », c'est qu'un
+-- organisateur a déjà plusieurs demandes en attente : les traiter (paid/rejected) puis relancer.
+CREATE UNIQUE INDEX IF NOT EXISTS uniq_payouts_un_seul_en_attente
+  ON public.payouts (organizer_id)
+  WHERE status = 'pending';
