@@ -235,7 +235,12 @@ router.get("/api/organizer/stats", requireRole("organizer", "admin"), async (req
 
 // --- Payouts (Demandes de retrait) ---
 
-const PAYOUT_METHODS = new Set(["orange_money", "mtn_momo", "moov_money", "wave", "bank_transfer"]);
+// Le formulaire envoie le libellé affiché (« Wave », « Orange Money », « Virement Bancaire »…) ;
+// les codes en snake_case restent acceptés. Liste fermée dans les deux cas.
+const PAYOUT_METHODS = new Set([
+  "orange_money", "mtn_momo", "moov_money", "wave", "bank_transfer",
+  "Orange Money", "MTN MoMo", "Moov Money", "Wave", "Virement Bancaire"
+]);
 
 // Solde net réellement disponible pour un organisateur : revenu net cumulé (déjà calculé
 // pour /api/organizer/stats) moins les retraits déjà demandés (en attente ou payés) — pour
