@@ -321,7 +321,7 @@ export const validateCheckout = (req: express.Request, res: express.Response, ne
     if (typeof item?.tier !== "string" || !item.tier.trim() || item.tier.length > 50) {
       return res.status(400).json({ error: "Chaque billet doit indiquer un type de tarif valide." });
     }
-    const normalizedTier = item.tier.toLowerCase();
+    const normalizedTier = item.tier.trim().toLowerCase();
 
     const qtyVal = Number(item?.quantity);
     if (isNaN(qtyVal) || qtyVal < 1 || qtyVal > 20) {

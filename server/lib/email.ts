@@ -80,6 +80,15 @@ export async function sendEmail({ to, subject, html }: { to: string; subject: st
   }
 }
 
+// Échappement des données saisies par des tiers avant insertion dans le HTML d'un e-mail.
+// Le nom d'un acheteur invité, le nom d'un destinataire de transfert ou le titre d'un événement
+// arrivent dans des e-mails envoyés À D'AUTRES PERSONNES (organisateur, destinataire, admin) :
+// non échappés, ils permettaient d'y glisser un lien ou un faux bouton sous la signature de
+// ClicBillet (hameçonnage depuis une adresse légitime).
+function h(value: unknown): string {
+  return escapeHtmlForEmail(String(value ?? ""));
+}
+
 // ==========================================
 // HELPERS DE FORMATAGE
 // ==========================================
@@ -175,7 +184,7 @@ export const ROLE_LABELS: Record<string, string> = {
 export function buildWelcomeEmailHtml(name: string, role: string): string {
   const roleLabel = ROLE_LABELS[role] || "Membre";
   return emailLayout("Bienvenue sur ClicBillet !", `
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${name},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(name)},</p>
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Votre compte <strong>${roleLabel}</strong> a bien été créé sur ClicBillet, la plateforme de billetterie événementielle en Côte d'Ivoire.</p>
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0;">Vous pouvez dès à présent vous connecter et profiter de la plateforme.</p>
   `);
@@ -192,7 +201,7 @@ export async function sendWelcomeEmail(user: { email: string; name: string; role
 // --- Réinitialisation de mot de passe ---
 export function buildPasswordResetHtml(name: string, resetUrl: string): string {
   return emailLayout("Réinitialisation de votre mot de passe", `
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${name},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(name)},</p>
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Vous avez demandé à réinitialiser le mot de passe de votre compte ClicBillet. Cliquez sur le lien ci-dessous pour choisir un nouveau mot de passe :</p>
     <p>${ctaButton("Réinitialiser mon mot de passe", resetUrl)}</p>
     <p style="font-size:12px; color:#6b7280; margin:0;">Ce lien expire dans 1 heure. Si vous n'êtes pas à l'origine de cette demande, ignorez simplement cet e-mail : votre mot de passe actuel reste inchangé.</p>
@@ -207,6 +216,29 @@ export async function sendPasswordResetEmail(user: { email: string; name: string
   });
 }
 
+// --- Mot de passe modifié ---
+// Envoyé après une réinitialisation aboutie. C'est le seul signal que reçoit le titulaire si
+// quelqu'un d'autre a pris la main sur sa boîte e-mail : sans lui, la prise de contrôle serait
+// silencieuse. Le nom vient de la base (saisi à l'inscription), donc échappé.
+export function buildPasswordChangedHtml(name: string, loginUrl: string): string {
+  const nom = String(name || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] as string));
+  return emailLayout("Votre mot de passe a été modifié", `
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${nom},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Le mot de passe de votre compte ClicBillet vient d'être réinitialisé, et les autres appareils connectés ont été déconnectés.</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;"><strong>Si c'est vous</strong>, il n'y a rien à faire.</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;"><strong>Si ce n'est pas vous</strong>, quelqu'un a accès à votre boîte e-mail : sécurisez-la d'abord, puis réinitialisez de nouveau votre mot de passe et contactez-nous sans attendre.</p>
+    <p>${ctaButton("Accéder à mon compte", loginUrl)}</p>
+  `);
+}
+
+export async function sendPasswordChangedEmail(user: { email: string; name: string }): Promise<void> {
+  await sendEmail({
+    to: user.email,
+    subject: "Votre mot de passe ClicBillet a été modifié",
+    html: buildPasswordChangedHtml(user.name, `${APP_ORIGIN}/connexion`)
+  });
+}
+
 // --- Tentative d'inscription sur une adresse déjà enregistrée ---
 // Envoyé au titulaire du compte existant quand quelqu'un relance une inscription avec son
 // adresse. C'est la contrepartie de la réponse générique du serveur (qui ne dit plus « cet
@@ -214,7 +246,7 @@ export async function sendPasswordResetEmail(user: { email: string; name: string
 // personne réellement concernée, elle, est prévenue et réorientée vers la connexion.
 export function buildExistingAccountNoticeHtml(name: string, loginUrl: string): string {
   return emailLayout("Votre compte ClicBillet existe déjà", `
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${name},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(name)},</p>
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Une inscription vient d'être tentée sur ClicBillet avec votre adresse e-mail. Un compte y est déjà associé, donc aucun nouveau compte n'a été créé.</p>
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;"><strong>Si c'est vous</strong>, connectez-vous directement :</p>
     <p>${ctaButton("Me connecter", loginUrl)}</p>
@@ -254,7 +286,7 @@ export function buildTicketConfirmationHtml(order: { buyerName: string; eventTit
       <p style="margin:0 0 14px; font-size:12.5px;">
         <span style="font-weight:bold; color:#6b7280;">Billet ${i + 1}/${order.tickets.length}</span>
         &nbsp;&nbsp;
-        <span style="display:inline-block; font-size:10px; font-weight:bold; letter-spacing:0.04em; text-transform:uppercase; padding:3px 9px; border-radius:999px; background-color:${pillBg}; color:${pillColor};">${tierLabel}</span>
+        <span style="display:inline-block; font-size:10px; font-weight:bold; letter-spacing:0.04em; text-transform:uppercase; padding:3px 9px; border-radius:999px; background-color:${pillBg}; color:${pillColor};">${h(tierLabel)}</span>
       </p>
     `;
     const body = unlocked
@@ -282,9 +314,9 @@ export function buildTicketConfirmationHtml(order: { buyerName: string; eventTit
   }).join("");
 
   const details = infoCard([
-    { label: "Événement", value: order.eventTitle },
-    { label: "Date", value: `${formatEventDateFr(order.eventDate)} à ${order.eventTime}` },
-    { label: "Lieu", value: order.eventVenue },
+    { label: "Événement", value: h(order.eventTitle) },
+    { label: "Date", value: `${formatEventDateFr(order.eventDate)} à ${h(order.eventTime)}` },
+    { label: "Lieu", value: h(order.eventVenue) },
     { label: "Billets", value: String(order.tickets.length) }
   ]);
 
@@ -299,7 +331,7 @@ export function buildTicketConfirmationHtml(order: { buyerName: string; eventTit
   `;
 
   return emailLayout(order.tickets.length > 1 ? "Vos billets sont confirmés !" : "Votre billet est confirmé !", `
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${order.buyerName},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(order.buyerName)},</p>
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">Merci pour votre achat. Voici les détails de votre commande :</p>
     ${details}
     ${intro}
@@ -326,10 +358,10 @@ export function buildTicketTransferredHtml(transfer: { recipientName: string; se
 
   const tierLabel = (transfer.tier || "standard").replace(/\b\w/g, (c) => c.toUpperCase());
   const details = infoCard([
-    { label: "Événement", value: transfer.eventTitle },
-    { label: "Date", value: `${formatEventDateFr(transfer.eventDate)} à ${transfer.eventTime}` },
-    { label: "Lieu", value: transfer.eventVenue },
-    { label: "Catégorie", value: tierLabel }
+    { label: "Événement", value: h(transfer.eventTitle) },
+    { label: "Date", value: `${formatEventDateFr(transfer.eventDate)} à ${h(transfer.eventTime)}` },
+    { label: "Lieu", value: h(transfer.eventVenue) },
+    { label: "Catégorie", value: h(tierLabel) }
   ]);
 
   const qrSection = unlocked
@@ -364,8 +396,8 @@ export function buildTicketTransferredHtml(transfer: { recipientName: string; se
   `;
 
   return emailLayout("Un billet vient de vous être transféré !", `
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${transfer.recipientName},</p>
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;"><strong>${transfer.senderName}</strong> vous a transféré son billet pour l'événement suivant. Le billet qu'il avait reçu au départ est désormais invalide — seul celui-ci vous donne accès à l'entrée.</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(transfer.recipientName)},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;"><strong>${h(transfer.senderName)}</strong> vous a transféré son billet pour l'événement suivant. Le billet qu'il avait reçu au départ est désormais invalide — seul celui-ci vous donne accès à l'entrée.</p>
     ${details}
     ${qrSection}
     ${clientSpaceLink}
@@ -383,8 +415,8 @@ export async function sendTicketTransferredEmail(transfer: { recipientEmail: str
 // --- Expéditeur d'un transfert de billet : simple accusé de réception ---
 export function buildTicketTransferConfirmationHtml(transfer: { senderName: string; recipientEmail: string; eventTitle: string }): string {
   return emailLayout("Votre billet a été transféré", `
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${transfer.senderName},</p>
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Votre billet pour <strong>${transfer.eventTitle}</strong> a bien été transféré à <strong>${transfer.recipientEmail}</strong>.</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(transfer.senderName)},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Votre billet pour <strong>${h(transfer.eventTitle)}</strong> a bien été transféré à <strong>${h(transfer.recipientEmail)}</strong>.</p>
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0;">Ce billet n'apparaît plus dans votre espace client et ne vous donnera plus accès à l'entrée. Si vous n'êtes pas à l'origine de cette action, contactez-nous immédiatement.</p>
   `);
 }
@@ -400,8 +432,8 @@ export async function sendTicketTransferConfirmationEmail(transfer: { senderEmai
 // --- Acheteur : échec de paiement ---
 export function buildPaymentFailedHtml(ticket: any): string {
   return emailLayout("Échec de votre paiement", `
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${ticket.buyerName || ticket.buyer_name},</p>
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Le paiement de votre commande pour l'événement <strong>${ticket.eventTitle || ticket.event_title}</strong> n'a pas pu être validé.</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(ticket.buyerName || ticket.buyer_name)},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Le paiement de votre commande pour l'événement <strong>${h(ticket.eventTitle || ticket.event_title)}</strong> n'a pas pu être validé.</p>
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0;">Aucun montant n'a été débité de façon définitive. Vous pouvez retenter votre achat depuis la plateforme.</p>
   `);
 }
@@ -418,8 +450,8 @@ export async function sendPaymentFailedEmail(ticket: any): Promise<void> {
 // --- Acheteur : réservation expirée faute de paiement dans les temps ---
 export function buildReservationExpiredHtml(ticket: any): string {
   return emailLayout("Votre réservation a expiré", `
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${ticket.buyerName || ticket.buyer_name},</p>
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Votre réservation pour l'événement <strong>${ticket.eventTitle || ticket.event_title}</strong> a expiré car le paiement n'a pas été finalisé dans le délai imparti.</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(ticket.buyerName || ticket.buyer_name)},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Votre réservation pour l'événement <strong>${h(ticket.eventTitle || ticket.event_title)}</strong> a expiré car le paiement n'a pas été finalisé dans le délai imparti.</p>
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0;">Aucun montant n'a été débité. Les places ont été remises en vente ; vous pouvez retenter votre achat depuis la plateforme si des billets sont encore disponibles.</p>
   `);
 }
@@ -436,14 +468,14 @@ export async function sendReservationExpiredEmail(ticket: any): Promise<void> {
 // --- Organisateur : nouvelle vente ---
 export function buildOrganizerSaleHtml(eventTitle: string, organizerName: string, ticket: any): string {
   const details = infoCard([
-    { label: "Acheteur", value: ticket.buyerName || ticket.buyer_name },
+    { label: "Acheteur", value: h(ticket.buyerName || ticket.buyer_name) },
     { label: "Quantité", value: `${ticket.quantity} billet${Number(ticket.quantity) > 1 ? "s" : ""}` },
     { label: "Montant", value: formatXOF(ticket.pricePaid ?? ticket.price_paid) }
   ], true);
 
   return emailLayout("Nouvelle vente de billet !", `
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${organizerName},</p>
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">Une nouvelle vente vient d'avoir lieu sur votre événement <strong>${eventTitle}</strong> :</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(organizerName)},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">Une nouvelle vente vient d'avoir lieu sur votre événement <strong>${h(eventTitle)}</strong> :</p>
     ${details}
   `);
 }
@@ -461,8 +493,8 @@ export async function sendOrganizerSaleEmail(organizerEmail: string, organizerNa
 export function buildOrganizerEventStatusHtml(eventTitle: string, organizerName: string, status: string): string {
   const statusLabel = status === "approved" ? "approuvé" : "rejeté";
   return emailLayout(`Votre événement a été ${statusLabel}`, `
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${organizerName},</p>
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0;">Votre événement <strong>${eventTitle}</strong> a été <strong>${statusLabel}</strong> par l'équipe de modération ClicBillet.</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(organizerName)},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0;">Votre événement <strong>${h(eventTitle)}</strong> a été <strong>${statusLabel}</strong> par l'équipe de modération ClicBillet.</p>
   `);
 }
 
@@ -481,11 +513,11 @@ export function buildOrganizerPayoutStatusHtml(organizerName: string, payout: an
   const statusLabels: Record<string, string> = { completed: "complété", rejected: "rejeté", pending: "en attente" };
   const statusLabel = statusLabels[payout.status] || payout.status;
   const details = infoCard([
-    { label: "Méthode", value: payout.method },
+    { label: "Méthode", value: h(payout.method) },
     { label: "Montant", value: formatXOF(payout.amount) }
   ], true);
   return emailLayout(`Votre demande de retrait est ${statusLabel}`, `
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">Bonjour ${organizerName}, votre demande de retrait est désormais <strong>${statusLabel}</strong> :</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">Bonjour ${h(organizerName)}, votre demande de retrait est désormais <strong>${statusLabel}</strong> :</p>
     ${details}
   `);
 }
@@ -502,8 +534,8 @@ export async function sendOrganizerPayoutStatusEmail(organizerEmail: string, org
 // --- Admin : nouvelle inscription organisateur ---
 export function buildAdminNewOrganizerHtml(user: { name: string; email: string }): string {
   const details = infoCard([
-    { label: "Nom", value: user.name },
-    { label: "Email", value: user.email }
+    { label: "Nom", value: h(user.name) },
+    { label: "Email", value: h(user.email) }
   ]);
   return emailLayout("Nouvel organisateur inscrit", `
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">Un nouvel organisateur vient de s'inscrire sur ClicBillet :</p>
@@ -520,23 +552,68 @@ export async function sendAdminNewOrganizerEmail(user: { name: string; email: st
 }
 
 // --- Admin : nouvelle demande de retrait ---
-export function buildAdminPayoutRequestHtml(organizerName: string, payout: any): string {
-  const details = infoCard([
-    { label: "Méthode", value: payout.method },
-    { label: "Montant", value: formatXOF(payout.amount) }
-  ], true);
+// "destination" dit si les coordonnées de versement sont celles déjà utilisées : un retrait vers
+// un numéro INCONNU est le signe typique d'un compte organisateur pris, c'est donc ce que l'admin
+// doit voir avant de payer — sans avoir à comparer lui-même à l'historique.
+export type DestinationRetrait = "habituelle" | "nouvelle" | "premiere";
+
+export function buildAdminPayoutRequestHtml(organizerName: string, payout: any, destination?: DestinationRetrait): string {
+  const libellesDestination: Record<DestinationRetrait, string> = {
+    habituelle: "Identique aux retraits précédents",
+    nouvelle: "⚠ NOUVELLE destination — à vérifier avant tout versement",
+    premiere: "Première demande de retrait de ce compte",
+  };
+  const rows = [
+    { label: "Méthode", value: h(payout.method) },
+    { label: "Montant", value: formatXOF(payout.amount) },
+  ];
+  if (destination) rows.splice(1, 0, { label: "Destination", value: libellesDestination[destination] });
+  const details = infoCard(rows, true);
   return emailLayout("Nouvelle demande de retrait", `
-    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">L'organisateur <strong>${organizerName}</strong> a soumis une nouvelle demande de retrait :</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">L'organisateur <strong>${h(organizerName)}</strong> a soumis une nouvelle demande de retrait :</p>
     ${details}
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0;">Rendez-vous sur le tableau de bord admin pour la traiter.</p>
   `);
 }
 
-export async function sendAdminPayoutRequestEmail(organizerName: string, payout: any): Promise<void> {
+export async function sendAdminPayoutRequestEmail(organizerName: string, payout: any, destination?: DestinationRetrait): Promise<void> {
   await sendEmail({
     to: ADMIN_NOTIFICATION_EMAIL,
-    subject: `Nouvelle demande de retrait de ${organizerName}`,
-    html: buildAdminPayoutRequestHtml(organizerName, payout)
+    subject: `${destination === "nouvelle" ? "⚠ Nouvelle destination — " : ""}Nouvelle demande de retrait de ${organizerName}`,
+    html: buildAdminPayoutRequestHtml(organizerName, payout, destination)
+  });
+}
+
+// --- Organisateur : accusé de réception d'une demande de retrait ---
+// Seul signal reçu par le titulaire si quelqu'un d'autre a demandé un retrait depuis son compte.
+// La destination est masquée (derniers caractères seulement) : un e-mail n'est pas un coffre.
+export function masquerDestination(details: string): string {
+  const brut = String(details || "").replace(/\s+/g, "");
+  if (brut.length <= 4) return "••••";
+  return `••••${brut.slice(-4)}`;
+}
+
+export function buildOrganizerPayoutRequestedHtml(name: string, payout: { amount: number; method: string }, destinationMasquee: string, loginUrl: string): string {
+  const details = infoCard([
+    { label: "Montant", value: formatXOF(payout.amount) },
+    { label: "Méthode", value: h(payout.method) },
+    { label: "Destination", value: h(destinationMasquee) },
+  ], true);
+  return emailLayout("Demande de retrait enregistrée", `
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(name)},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">Une demande de retrait vient d'être faite depuis votre compte :</p>
+    ${details}
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;"><strong>Si c'est vous</strong>, il n'y a rien à faire : elle sera traitée par notre équipe.</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;"><strong>Si ce n'est pas vous</strong>, changez immédiatement votre mot de passe et contactez-nous avant tout versement.</p>
+    <p>${ctaButton("Accéder à mon compte", loginUrl)}</p>
+  `);
+}
+
+export async function sendOrganizerPayoutRequestedEmail(user: { email: string; name: string }, payout: { amount: number; method: string }, destinationMasquee: string): Promise<void> {
+  await sendEmail({
+    to: user.email,
+    subject: "Demande de retrait enregistrée sur votre compte ClicBillet",
+    html: buildOrganizerPayoutRequestedHtml(user.name, payout, destinationMasquee, `${APP_ORIGIN}/connexion`)
   });
 }
 

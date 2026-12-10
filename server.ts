@@ -10,8 +10,9 @@ import cookieParser from "cookie-parser";
 
 import { PORT, HMR_PORT, PAYMENT_GATEWAY_ORIGINS, SUPABASE_REALTIME_ORIGINS, isProduction } from "./server/lib/config.js";
 import { apiGeneralRateLimiter } from "./server/lib/rateLimiters.js";
-import { requireAuth, requireRole } from "./server/lib/auth.js";
+import { requireAuth, requireRole, requireAdminMfa } from "./server/lib/auth.js";
 import { sanitizeObject } from "./server/lib/security.js";
+import { auditAdminActions } from "./server/lib/audit.js";
 import { findPublicEventById, buildEventPreviewTags, injectPreviewTags } from "./server/lib/socialPreview.js";
 
 import eventsRouter from "./server/routes/events.js";
@@ -124,7 +125,7 @@ app.use((req: express.Request, res: express.Response, next: express.NextFunction
 });
 
 // Sécurisation des endpoints administrateurs et organisateurs
-app.use("/api/admin", requireAuth, requireRole("admin"));
+app.use("/api/admin", requireAuth, requireRole("admin"), auditAdminActions, requireAdminMfa);
 app.use("/api/organizer", requireAuth);
 app.use("/api/vendor", requireAuth);
 

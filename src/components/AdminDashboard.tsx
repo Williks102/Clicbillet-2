@@ -20,6 +20,8 @@ import { normalizeReport } from "../lib/reportStats";
 
 interface AdminDashboardProps {
   user: User;
+  /** Ouvre la page profil, où se trouve l'activation de la double authentification. */
+  onOpenProfile?: () => void;
 }
 
 interface AdminStats {
@@ -76,11 +78,13 @@ const ADMIN_SUB_TAB_ICONS: Record<AdminSubTab, React.ReactNode> = {
   configuration: <Settings className="h-4 w-4" />
 };
 
-export default function AdminDashboard({ user }: AdminDashboardProps) {
+export default function AdminDashboard({ user, onOpenProfile }: AdminDashboardProps) {
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [payouts, setPayouts] = useState<any[]>([]);
   const [transactions, setTransactions] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  // Le serveur refuse l'administration à une session sans second facteur (cf. requireAdminMfa).
+  const [mfaRequired, setMfaRequired] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeSubTab, setActiveSubTab] = useState<AdminSubTab>("overview");
 
@@ -166,6 +170,13 @@ export default function AdminDashboard({ user }: AdminDashboardProps) {
         authFetch("/api/admin/vendor-requests", {}),
         authFetch("/api/admin/vendor-stats", {})
       ]);
+      if (response.status === 403) {
+        const refus = await response.clone().json().catch(() => null);
+        if (refus?.code === "mfa-required") {
+          setMfaRequired(true);
+          return;
+        }
+      }
       if (!response.ok) {
         throw new Error("Impossible de communiquer avec l'interface d'administration.");
       }
@@ -533,6 +544,29 @@ export default function AdminDashboard({ user }: AdminDashboardProps) {
   if (loading) {
     return (
       <PageSkeleton id="admin-dashboard-loading" label="Ouverture de la console de supervision" />
+    );
+  }
+
+  if (mfaRequired) {
+    return (
+      <div className="mx-auto max-w-lg rounded-2xl border border-orange-200 bg-orange-50 p-6 text-center" id="admin-mfa-required">
+        <ShieldAlert className="mx-auto h-10 w-10 text-orange-600" />
+        <h2 className="mt-3 text-lg font-black text-gray-900">Double authentification requise</h2>
+        <p className="mt-2 text-sm leading-relaxed text-gray-600">
+          L'administration est réservée aux sessions protégées par un second facteur. Activez la double
+          authentification dans votre profil (application d'authentification), puis reconnectez-vous : le
+          code vous sera demandé à chaque connexion.
+        </p>
+        {onOpenProfile && (
+          <button
+            type="button"
+            onClick={onOpenProfile}
+            className="mt-5 rounded-xl bg-orange-600 px-5 py-2.5 text-xs font-black text-white hover:bg-orange-700 transition-colors"
+          >
+            Activer la double authentification
+          </button>
+        )}
+      </div>
     );
   }
 

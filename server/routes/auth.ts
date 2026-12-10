@@ -4,8 +4,8 @@ import crypto from "crypto";
 import { isSupabaseEnabled, supabase, supabaseAdmin, createEphemeralAuthClient, APP_ORIGIN } from "../lib/config.js";
 import { getDB, saveDB } from "../lib/db.js";
 import { runInBackground } from "../lib/utils.js";
-import { sendWelcomeEmail, sendAdminNewOrganizerEmail, sendPasswordResetEmail, sendExistingAccountNoticeEmail } from "../lib/email.js";
-import { registerRateLimiter, loginRateLimiter, resetPasswordRateLimiter, mfaVerifyRateLimiter, forgotPasswordRateLimiter, resendConfirmationRateLimiter } from "../lib/rateLimiters.js";
+import { sendWelcomeEmail, sendAdminNewOrganizerEmail, sendPasswordResetEmail, sendPasswordChangedEmail, sendExistingAccountNoticeEmail } from "../lib/email.js";
+import { registerRateLimiter, loginRateLimiter, resetPasswordRateLimiter, mfaVerifyRateLimiter, forgotPasswordRateLimiter, resendConfirmationRateLimiter, quotaDisponible } from "../lib/rateLimiters.js";
 import { validateRegister, validateLogin, validateForgotPassword, validateResetPassword } from "../lib/validators.js";
 import {
   requireAuth, requireRole,
@@ -563,17 +563,46 @@ router.post("/api/auth/reset-password", resetPasswordRateLimiter, validateResetP
 
       // Ouvre une session directement après la réinitialisation, comme à l'inscription
       // (cf. /api/auth/register), pour que le frontend reparte avec un token valide.
+      //
+      // EXCEPTION — comptes avec double authentification : le lien reçu par e-mail ne prouve
+      // QUE la maîtrise de la boîte de réception. Ouvrir ici une session complète
+      // contournerait le second facteur (TOTP) : quiconque contrôle la boîte d'un organisateur
+      // ou d'un admin passerait de « e-mail compromis » à « compte compromis », sans jamais
+      // voir le code. On exige donc de repasser par /api/auth/login, qui le demande.
+      //
+      // Dans tous les cas, les sessions déjà ouvertes sont révoquées : un mot de passe réinitialisé
+      // parce qu'on le croit compromis ne doit pas laisser vivre la session de l'intrus.
       let sessionToken: string | undefined;
       let sessionRefreshToken: string | undefined;
+      let requiresLogin = true; // échec fermé : sans preuve que la session est sûre, pas de session
       try {
-        const { data: signInData } = await createEphemeralAuthClient().auth.signInWithPassword({
+        const resetAuthClient = createEphemeralAuthClient();
+        const { data: signInData } = await resetAuthClient.auth.signInWithPassword({
           email: resetEntry.email,
           password: newPassword
         });
-        sessionToken = signInData?.session?.access_token;
-        sessionRefreshToken = signInData?.session?.refresh_token;
+        const nouvelleSession = signInData?.session;
+        if (nouvelleSession) {
+          const { data: aalData } = await resetAuthClient.auth.mfa.getAuthenticatorAssuranceLevel();
+          const secondFacteurRequis = !aalData || (aalData.nextLevel === "aal2" && aalData.currentLevel !== "aal2");
+          // "others" garde la session qu'on vient d'ouvrir ; "global" révoque tout, elle comprise.
+          await supabaseAdmin.auth.admin.signOut(nouvelleSession.access_token, secondFacteurRequis ? "global" : "others");
+          if (!secondFacteurRequis) {
+            sessionToken = nouvelleSession.access_token;
+            sessionRefreshToken = nouvelleSession.refresh_token;
+            requiresLogin = false;
+          }
+        }
       } catch (signInErr: any) {
-        console.warn("[Supabase Warning] Impossible d'ouvrir une session juste après la réinitialisation :", signInErr.message);
+        console.warn("[Supabase Warning] Session post-réinitialisation non ouverte :", signInErr.message);
+      }
+
+      // Prévient le titulaire : si ce n'est pas lui qui a changé le mot de passe, c'est ainsi qu'il le sait.
+      runInBackground(sendPasswordChangedEmail({ email: resetEntry.email, name: profile?.name || "" }));
+
+      if (requiresLogin) {
+        clearSessionCookies(res);
+        return res.json({ passwordReset: true, requiresLogin: true });
       }
 
       setSessionCookies(res, { token: sessionToken, refreshToken: sessionRefreshToken });
@@ -1022,10 +1051,21 @@ router.post("/api/auth/mfa/login-verify", mfaVerifyRateLimiter, async (req: expr
 
   try {
     const client = createEphemeralAuthClient();
-    const { error: setErr } = await client.auth.setSession({ access_token: pendingAccess, refresh_token: pendingRefresh });
+    const { data: pendingSession, error: setErr } = await client.auth.setSession({ access_token: pendingAccess, refresh_token: pendingRefresh });
     if (setErr) {
       clearMfaPendingCookies(res);
       return res.status(401).json({ error: "Session expirée, reconnectez-vous." });
+    }
+
+    // Plafond PAR COMPTE, en plus du plafond par IP (mfaVerifyRateLimiter). Un code TOTP a un
+    // million de valeurs : à 10 essais par IP, un attaquant qui change d'IP (VPN, proxies) n'est
+    // jamais ralenti. L'identifiant vient de la session que Supabase vient de valider, pas du
+    // cookie brut : on ne peut donc pas faire compter les essais sur le compte d'un autre.
+    // Au-delà, la session en attente est détruite : il faut refaire un login complet.
+    const compteVerifie = pendingSession?.user?.id;
+    if (compteVerifie && !(await quotaDisponible(`mfa-account:${compteVerifie}`, 8, 15 * 60))) {
+      clearMfaPendingCookies(res);
+      return res.status(429).json({ error: "Trop de tentatives de vérification sur ce compte. Réessayez dans quelques minutes." });
     }
 
     const { data: factors, error: factorsErr } = await client.auth.mfa.listFactors();

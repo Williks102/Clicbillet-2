@@ -282,3 +282,9 @@ export const SUPABASE_REALTIME_ORIGINS = SUPABASE_HOST
   ? [`https://${SUPABASE_HOST}`, `wss://${SUPABASE_HOST}`]
   : [];
 
+// Double authentification obligatoire pour l'administration (cf. requireAdminMfa, lib/auth.ts).
+// Activée par défaut dès que Supabase est utilisé. ADMIN_REQUIRE_MFA=false est une issue de
+// secours (admin verrouillé hors de sa console, par exemple appareil TOTP perdu) : à poser
+// dans Vercel le temps de réparer, puis à retirer. Elle n'est pas lue ailleurs.
+export const ADMIN_REQUIRE_MFA = process.env.ADMIN_REQUIRE_MFA !== "false";
+

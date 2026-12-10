@@ -9,8 +9,8 @@ import { isSupabaseEnabled, supabase } from "../lib/config.js";
 import { getDB, saveDB } from "../lib/db.js";
 import { runInBackground } from "../lib/utils.js";
 import { sendReservationExpiredEmail, RESEND_API_BASE } from "../lib/email.js";
-import { releaseWaitingRoomSlot } from "../lib/waitingRoom.js";
-import { groupTicketsByOrder, ticketEmailShape } from "../lib/paymentConfirmation.js";
+import { groupTicketsByOrder } from "../lib/paymentConfirmation.js";
+import { expirerBilletsEnAttente } from "../lib/pendingExpiry.js";
 import { CRON_SECRET, IS_NON_DEV_DEPLOYMENT, PENDING_TICKET_EXPIRY_MINUTES, ABANDONED_TICKET_RETENTION_DAYS, RESEND_API_KEY, RESEND_FROM_EMAIL } from "../lib/config.js";
 
 const router = express.Router();
@@ -53,59 +53,11 @@ router.get("/api/cron/expire-pending-tickets", async (req: express.Request, res:
   const retentionCutoffIso = new Date(Date.now() - ABANDONED_TICKET_RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
 
   if (isSupabaseEnabled && supabase) {
-    const { data: staleTickets, error } = await supabase
-      .from("tickets")
-      .select("*")
-      .like("transaction_ref", "PENDING-%")
-      .lt("purchase_date", cutoffIso);
-
-    if (error) {
-      console.error("[Cron] Erreur récupération billets PENDING expirés:", error.message);
-      return res.status(500).json({ error: "Erreur lors de la récupération des billets expirés." });
-    }
-
     let expiredCount = 0;
-    if (staleTickets && staleTickets.length > 0) {
-      // Une décrémentation par événement (pas par billet) pour limiter les allers-retours,
-      // sur le même modèle que l'incrémentation faite à la création de la commande.
-      // Le détail par catégorie est nécessaire : les plafonds par palier ont eux aussi leur
-      // compteur, qu'il faut créditer en même temps que la capacité globale.
-      const qtyByEvent: Record<string, { total: number; tiers: Record<string, number> }> = {};
-      for (const t of staleTickets) {
-        const q = Number(t.quantity || 1);
-        const e = (qtyByEvent[t.event_id] ||= { total: 0, tiers: {} });
-        e.total += q;
-        const tier = String(t.tier || "").toLowerCase();
-        if (tier) e.tiers[tier] = (e.tiers[tier] || 0) + q;
-      }
-      for (const [eventId, { total, tiers }] of Object.entries(qtyByEvent)) {
-        // Décrément relatif côté base (cf. supabase_setup.sql section 25). Le lire-puis-
-        // réécrire d'avant effaçait les ventes conclues pendant le passage du cron : une
-        // place vendue entre la lecture et l'écriture disparaissait du compte, et l'événement
-        // se retrouvait à survendre d'autant.
-        const { error: releaseError } = await supabase.rpc("release_tickets", {
-          p_event_id: eventId,
-          p_qty: total,
-          p_items: Object.entries(tiers).map(([tier, quantity]) => ({ tier, quantity }))
-        });
-        if (releaseError) {
-          console.error(`[Cron] Places non rendues pour ${eventId} :`, releaseError.message);
-        }
-      }
-
-      for (const t of staleTickets) {
-        const newRef = String(t.transaction_ref).replace("PENDING-", "EXPIRED-");
-        await supabase.from("tickets").update({ transaction_ref: newRef }).eq("id", t.id);
-        runInBackground(releaseWaitingRoomSlot(t.event_id, t.buyer_id));
-      }
-
-      const shaped = staleTickets.map((t: any) => ticketEmailShape({ source: "supabase" as const, raw: t }));
-      for (const group of groupTicketsByOrder(shaped)) {
-        runInBackground(sendReservationExpiredEmail(group[0]));
-      }
-
-      expiredCount = staleTickets.length;
-      console.log(`[Cron] ${expiredCount} billet(s) PENDING expiré(s) (délai ${PENDING_TICKET_EXPIRY_MINUTES} min).`);
+    try {
+      expiredCount = await expirerBilletsEnAttente();
+    } catch (err: any) {
+      return res.status(500).json({ error: "Erreur lors de la récupération des billets expirés." });
     }
 
     // Purge de rétention : supprime définitivement les paniers abandonnés/échoués (jamais

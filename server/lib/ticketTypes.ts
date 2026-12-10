@@ -198,6 +198,35 @@ export function refusFenetreDeVente(
 }
 
 /**
+ * Refuse un achat dont un tarif n'existe pas dans la grille de l'événement.
+ *
+ * Sans ce contrôle, un nom de tarif inconnu (« vip » avec une espace, un caractère invisible…)
+ * ne correspondait à aucune ligne de la grille : le prix retombait sur celui de base de
+ * l'événement, la fenêtre de vente et le plafond du tarif n'étaient jamais appliqués, et le
+ * billet était pourtant émis sous le nom fourni — affiché « VIP » au contrôleur à l'entrée.
+ *
+ * Un événement SANS grille (billet unique, ancien format) n'a pas de tarif à contrôler : il
+ * n'y a alors que le prix de base, aucun moyen de payer moins que lui.
+ */
+export function refusTarifInconnu(
+  typesDeBillets: unknown,
+  items: Array<{ tier: string; quantity: number }>
+): string | null {
+  const grille = (Array.isArray(typesDeBillets) ? typesDeBillets : []).filter(
+    (t: any) => t && typeof t.name === "string"
+  );
+  if (grille.length === 0) return null;
+
+  const cles = new Set(grille.map((t: any) => cleDuTarif(t.name)));
+  for (const item of items) {
+    if (!cles.has(cleDuTarif(item.tier))) {
+      return "Un des types de billet demandés n'existe pas pour cet événement.";
+    }
+  }
+  return null;
+}
+
+/**
  * Garde-fou de modification d'événement : un tarif déjà vendu ne peut être ni supprimé, ni
  * renommé, ni ramené sous le nombre de billets émis.
  *

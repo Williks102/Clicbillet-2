@@ -1,7 +1,7 @@
 import { isSupabaseEnabled, supabase } from "./config.js";
 import { getDB, saveDB } from "./db.js";
 import { runInBackground } from "./utils.js";
-import { sendTicketEmail, sendPaymentFailedEmail } from "./email.js";
+import { sendTicketEmail, sendPaymentFailedEmail, sendOrganizerSaleEmail } from "./email.js";
 import { releaseWaitingRoomSlot } from "./waitingRoom.js";
 
 // Callback / Webhook endpoint pour recevoir les notifications de Paystack
@@ -156,9 +156,23 @@ export async function confirmPaymentForTickets(resolvedTickets: ResolvedTicket[]
     const newRef = currentRef.replace("PENDING-", "PAID-");
 
     if (resolved.source === "supabase" && supabase) {
-      const { error } = await supabase.from("tickets").update({ transaction_ref: newRef }).eq("id", t.id);
+      // Conditionnelle à l'état lu : si l'expiration (cron ou tunnel d'achat) a basculé ce billet
+      // en "EXPIRED-" entre la lecture et ici, la ligne ne correspond plus et on ne la ressuscite
+      // pas — sa place a déjà été rendue au stock et peut être revendue. Les deux écritures
+      // (expiration, confirmation) portent la même condition : exactement une des deux gagne.
+      const { data: majLigne, error } = await supabase
+        .from("tickets")
+        .update({ transaction_ref: newRef })
+        .eq("id", t.id)
+        .eq("transaction_ref", currentRef)
+        .select("id")
+        .maybeSingle();
       if (error) {
         console.error(`[Payment Confirmation] Échec mise à jour Supabase pour id=${t.id}:`, error.message);
+        continue;
+      }
+      if (!majLigne) {
+        console.warn(`[Payment Confirmation] Billet ${t.id} déjà modifié (expiré ou confirmé entre-temps) : non confirmé ici.`);
         continue;
       }
       t.transaction_ref = newRef;
@@ -173,7 +187,11 @@ export async function confirmPaymentForTickets(resolvedTickets: ResolvedTicket[]
       runInBackground(releaseWaitingRoomSlot(localTicket.eventId, localTicket.buyerId));
     }
 
-    newlyConfirmed.push(ticketEmailShape(resolved));
+    newlyConfirmed.push({
+      ...ticketEmailShape(resolved),
+      eventId: resolved.source === "supabase" ? t.event_id : t.eventId,
+      pricePaid: Number((resolved.source === "supabase" ? t.price_paid : t.pricePaid) ?? 0)
+    });
     confirmedCount++;
   }
 
@@ -192,9 +210,46 @@ export async function confirmPaymentForTickets(resolvedTickets: ResolvedTicket[]
       eventVenue: first.eventVenue,
       tickets: group.map((t) => ({ tier: t.tier, qrCodeData: t.qrCodeData }))
     }));
+
+    // L'organisateur n'est prévenu d'une vente qu'ICI, une fois le paiement confirmé — et non à la
+    // création de la commande : sinon n'importe qui, sans payer, pouvait inonder sa boîte de
+    // fausses « nouvelles ventes » (et lui faire croire à un chiffre d'affaires inexistant).
+    runInBackground(notifierVenteOrganisateur(group));
   }
 
   return confirmedCount;
+}
+
+// Prévient l'organisateur d'une vente confirmée (commande = un groupe de billets).
+export async function notifierVenteOrganisateur(group: any[]): Promise<void> {
+  const first = group[0];
+  const quantity = group.length;
+  const pricePaid = group.reduce((sum, t) => sum + (Number(t.pricePaid) || 0), 0);
+  try {
+    let organizerEmail: string | undefined;
+    let organizerName = "";
+    if (isSupabaseEnabled && supabase) {
+      const { data: evt } = await supabase.from("events").select("organizer_id, organizer_name").eq("id", first.eventId).maybeSingle();
+      if (!evt) return;
+      organizerName = evt.organizer_name || "";
+      const { data: org } = await supabase.from("users").select("email").eq("id", evt.organizer_id).maybeSingle();
+      organizerEmail = org?.email;
+    } else {
+      const db = getDB();
+      const evt = (db.events || []).find((e: any) => e.id === first.eventId) as any;
+      if (!evt) return;
+      organizerName = evt.organizerName || "";
+      organizerEmail = (db.users || []).find((u: any) => u.id === evt.organizerId)?.email;
+    }
+    if (!organizerEmail) return;
+    await sendOrganizerSaleEmail(organizerEmail, organizerName, first.eventTitle, {
+      buyerName: first.buyerName,
+      quantity,
+      pricePaid
+    });
+  } catch (err: any) {
+    console.warn("[Email] Notification organisateur (vente) échouée :", err.message);
+  }
 }
 
 export async function notifyPaymentFailedForTickets(resolvedTickets: ResolvedTicket[]): Promise<void> {

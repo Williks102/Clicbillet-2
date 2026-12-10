@@ -14,10 +14,11 @@ import { isSupabaseEnabled, supabase, isProduction } from "../lib/config.js";
 import { getDB, saveDB } from "../lib/db.js";
 import { requireAuth, optionalAuth } from "../lib/auth.js";
 import { validateCheckout } from "../lib/validators.js";
-import { refusFenetreDeVente } from "../lib/ticketTypes.js";
+import { refusFenetreDeVente, refusTarifInconnu, cleDuTarif } from "../lib/ticketTypes.js";
 import { runInBackground, isEventPast, generateTicketQrCode } from "../lib/utils.js";
 import { sendOrganizerSaleEmail, sendTicketEmail } from "../lib/email.js";
-import { checkoutRateLimiter } from "../lib/rateLimiters.js";
+import { checkoutRateLimiter, quotaDisponible } from "../lib/rateLimiters.js";
+import { expirerBilletsEnAttente } from "../lib/pendingExpiry.js";
 import { evaluateWaitingRoomGate, advanceAndGetWaitingRoomStatus } from "../lib/waitingRoom.js";
 
 const router = express.Router();
@@ -149,6 +150,10 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
       // réservation : un tarif fermé ne doit pas entamer le compteur, sinon il faudrait
       // rendre les places aussitôt. Le sélecteur de la page événement grise déjà ces tarifs,
       // mais lui seul ne protège rien — un appel direct à /api/checkout le contourne.
+      const refusTarif = refusTarifInconnu(event.ticket_types, items);
+      if (refusTarif) {
+        return res.status(400).json({ error: refusTarif });
+      }
       const refusFenetre = refusFenetreDeVente(event.ticket_types, items);
       if (refusFenetre) {
         return res.status(400).json({ error: refusFenetre });
@@ -177,6 +182,52 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
         }
       }
 
+      // Plafonds anti-accaparement. L'achat invité réserve du stock (jusqu'à 20 places par commande)
+      // SANS rien payer ; le limiteur par IP, seul, est contourné en changeant d'IP. Un acheteur de
+      // mauvaise foi pouvait ainsi afficher « complet » sur tout un événement, puis recommencer à
+      // l'expiration. Trois barrières, sur des clés que l'IP ne change pas :
+      //   1. quota de commandes par adresse e-mail et par téléphone (compteur partagé en base) ;
+      //   2. plafond de places EN ATTENTE par acheteur et par événement ;
+      //   3. plafond de places en attente détenues par l'ensemble des invités sur l'événement, pour
+      //      qu'une nuée de fausses identités ne puisse jamais bloquer plus d'un quart du stock.
+      // Une réservation payée sort de ces comptes : seuls les paniers non réglés comptent.
+      const MAX_EN_ATTENTE_PAR_ACHETEUR = 20;
+      const PART_MAX_INVITES_EN_ATTENTE = 0.25;
+      const PLANCHER_INVITES_EN_ATTENTE = 30;
+
+      if (!(await quotaDisponible(`checkout-email:${String(buyerEmail).toLowerCase()}`, 6, 30 * 60))) {
+        return res.status(429).json({ error: "Trop de commandes avec cette adresse e-mail. Réessayez dans quelques minutes." });
+      }
+      if (!authUser && guestPhone) {
+        const chiffres = String(guestPhone).replace(/\D+/g, "");
+        if (chiffres && !(await quotaDisponible(`checkout-phone:${chiffres}`, 6, 30 * 60))) {
+          return res.status(429).json({ error: "Trop de commandes avec ce numéro de téléphone. Réessayez dans quelques minutes." });
+        }
+      }
+
+      const { count: enAttenteAcheteur } = await supabase
+        .from("tickets")
+        .select("id", { count: "exact", head: true })
+        .eq("event_id", eventId)
+        .like("transaction_ref", "PENDING-%")
+        .eq("buyer_email", buyerEmail);
+      if ((enAttenteAcheteur || 0) + totalQuantity > MAX_EN_ATTENTE_PAR_ACHETEUR) {
+        return res.status(409).json({ error: "Vous avez déjà des billets en attente de paiement pour cet événement. Réglez-les ou attendez leur expiration avant d'en réserver d'autres." });
+      }
+
+      if (!authUser) {
+        const { count: enAttenteInvites } = await supabase
+          .from("tickets")
+          .select("id", { count: "exact", head: true })
+          .eq("event_id", eventId)
+          .like("transaction_ref", "PENDING-%")
+          .like("buyer_id", "guest-%");
+        const plafondInvites = Math.max(PLANCHER_INVITES_EN_ATTENTE, Math.floor(Number(event.total_tickets || 0) * PART_MAX_INVITES_EN_ATTENTE));
+        if ((enAttenteInvites || 0) + totalQuantity > plafondInvites) {
+          return res.status(429).json({ error: "Beaucoup de réservations sont en cours pour cet événement. Réessayez dans quelques minutes, ou connectez-vous pour acheter." });
+        }
+      }
+
       // Réservation du stock : un seul aller-retour, décidé ENTIÈREMENT en base
       // (cf. supabase_setup.sql section 25). La capacité globale ET les plafonds par
       // catégorie sont vérifiés puis avancés sous le verrou de la ligne de l'événement,
@@ -188,14 +239,32 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
       // Une campagne de charge sur le schéma réel l'a mesuré : 200 acheteurs simultanés sur
       // 100 places obtenaient 200 billets, compteur affiché à 1. C'est le scénario même
       // d'une mise en vente très demandée — exactement quand il ne faut pas survendre.
-      const { data: reservation, error: reserveError } = await supabase.rpc("reserve_tickets", {
+      const reserver = () => supabase.rpc("reserve_tickets", {
         p_event_id: eventId,
         p_qty: totalQuantity,
         p_items: items.map((it: any) => ({ tier: it.tier, quantity: it.quantity }))
       });
+
+      let { data: reservation, error: reserveError } = await reserver();
       if (reserveError) throw reserveError;
 
-      const verdict = Array.isArray(reservation) ? reservation[0] : reservation;
+      let verdict = Array.isArray(reservation) ? reservation[0] : reservation;
+
+      // Refus faute de places : des paniers périmés les retiennent peut-être encore. On relance
+      // l'expiration pour CET événement puis on retente une fois — le stock se libère ainsi même
+      // si le planificateur externe du cron est à l'arrêt.
+      if (!verdict?.ok && (verdict?.reason === "capacite" || verdict?.reason === "palier")) {
+        const liberes = await expirerBilletsEnAttente({ eventId }).catch((e: any) => {
+          console.warn(`[Checkout] Expiration à la demande impossible pour ${eventId} :`, e?.message);
+          return 0;
+        });
+        if (liberes > 0) {
+          ({ data: reservation, error: reserveError } = await reserver());
+          if (reserveError) throw reserveError;
+          verdict = Array.isArray(reservation) ? reservation[0] : reservation;
+        }
+      }
+
       if (!verdict?.ok) {
         if (verdict?.reason === "palier") {
           return res.status(400).json({ error: `Il n'y a plus assez de places disponibles pour la catégorie "${verdict.tier_label}".` });
@@ -228,7 +297,7 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
       const ticketRows: any[] = [];
       let unitIdx = 0;
       for (const item of items) {
-        const selectedTier = ticketTypes.find((t: any) => typeof t.name === "string" && t.name.toLowerCase() === item.tier);
+        const selectedTier = ticketTypes.find((t: any) => typeof t.name === "string" && cleDuTarif(t.name) === item.tier);
         const unitPrice = selectedTier ? Number(selectedTier.price) : Number(event.price);
         totalPrice += unitPrice * item.quantity;
         for (let u = 0; u < item.quantity; u++) {
@@ -312,20 +381,24 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
         quantity: newTkt.quantity
       }));
 
-      // Notification organisateur (best-effort, ne doit jamais bloquer la réponse)
-      try {
-        const { data: organizerUser } = await supabase
-          .from("users")
-          .select("email")
-          .eq("id", event.organizer_id)
-          .maybeSingle();
-        runInBackground(sendOrganizerSaleEmail(organizerUser?.email, event.organizer_name, event.title, {
-          buyerName,
-          quantity: totalQuantity,
-          pricePaid: totalPrice
-        }));
-      } catch (e: any) {
-        console.warn("[Email] Notification organisateur (vente) échouée :", e.message);
+      // Notification organisateur (best-effort, ne doit jamais bloquer la réponse).
+      // Uniquement pour une commande GRATUITE, confirmée sur-le-champ : une commande payante est
+      // annoncée à la confirmation du paiement (cf. notifierVenteOrganisateur), jamais avant.
+      if (totalPrice === 0) {
+        try {
+          const { data: organizerUser } = await supabase
+            .from("users")
+            .select("email")
+            .eq("id", event.organizer_id)
+            .maybeSingle();
+          runInBackground(sendOrganizerSaleEmail(organizerUser?.email, event.organizer_name, event.title, {
+            buyerName,
+            quantity: totalQuantity,
+            pricePaid: totalPrice
+          }));
+        } catch (e: any) {
+          console.warn("[Email] Notification organisateur (vente) échouée :", e.message);
+        }
       }
 
       // Billets gratuits : envoyer l'email de confirmation immédiatement (pas de webhook).
@@ -376,6 +449,10 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
     return res.status(400).json({ error: "Désolé, il n'y a plus assez de places disponibles." });
   }
 
+  const refusTarifLocal = refusTarifInconnu(event.ticketTypes, items);
+  if (refusTarifLocal) {
+    return res.status(400).json({ error: refusTarifLocal });
+  }
   const refusFenetreLocal = refusFenetreDeVente(event.ticketTypes, items);
   if (refusFenetreLocal) {
     return res.status(400).json({ error: refusFenetreLocal });
@@ -388,7 +465,7 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
   const newTickets: any[] = [];
   let unitIdx = 0;
   for (const item of items) {
-    const selectedTier = ticketTypes.find((t: any) => typeof t.name === "string" && t.name.toLowerCase() === item.tier);
+    const selectedTier = ticketTypes.find((t: any) => typeof t.name === "string" && cleDuTarif(t.name) === item.tier);
     const unitPrice = selectedTier ? Number(selectedTier.price) : Number(event.price);
     totalPrice += unitPrice * item.quantity;
     for (let u = 0; u < item.quantity; u++) {

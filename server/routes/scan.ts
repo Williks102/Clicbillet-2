@@ -128,16 +128,39 @@ router.post("/api/verify-ticket", requireAuth, requireRole("organizer", "admin")
       }
 
       // Mark as verified
+      //
+      // La condition sur "scanned" est portée par l'UPDATE lui-même, pas seulement par la
+      // lecture plus haut : deux contrôleurs qui scannent le même QR (capture d'écran partagée,
+      // deux portes) lisaient tous deux « non scanné » puis écrivaient tous deux — deux
+      // personnes entraient avec un seul billet. Ici, un seul UPDATE peut toucher la ligne.
       const verifiedAt = new Date().toISOString();
-      const { error: updateError } = await supabase
+      const { data: majLigne, error: updateError } = await supabase
         .from("tickets")
         .update({
           scanned: true,
           scanned_at: verifiedAt
         })
-        .eq("id", ticket.id);
+        .eq("id", ticket.id)
+        .eq("scanned", false)
+        .select("id")
+        .maybeSingle();
 
       if (updateError) throw updateError;
+
+      if (!majLigne) {
+        // Un autre scan a gagné la course entre la lecture et l'écriture.
+        const { data: gagnant } = await supabase
+          .from("tickets")
+          .select("scanned_at")
+          .eq("id", ticket.id)
+          .maybeSingle();
+        return res.status(200).json({
+          success: false,
+          alreadyScanned: true,
+          scannedAt: gagnant?.scanned_at ?? null,
+          ticket: { ...mappedTicket, scanned: true, scannedAt: gagnant?.scanned_at ?? null }
+        });
+      }
 
       mappedTicket.scanned = true;
       mappedTicket.scannedAt = verifiedAt;
@@ -320,7 +343,9 @@ function construireManifeste(evt: any, billets: any[]) {
 // Remontée du journal local à la reconnexion.
 router.post("/api/scan/sync", requireAuth, requireRole("organizer", "admin"), async (req: express.Request, res: express.Response) => {
   const authUser = (req as any).user;
-  const { deviceId, passages } = req.body || {};
+  const { passages } = req.body || {};
+  // Identifiant d'appareil : texte libre fourni par le client, borné avant d'être stocké.
+  const deviceId = typeof req.body?.deviceId === "string" ? req.body.deviceId.slice(0, 100) : null;
 
   if (!Array.isArray(passages)) {
     return res.status(400).json({ error: "Journal de passages invalide." });
@@ -355,10 +380,17 @@ router.post("/api/scan/sync", requireAuth, requireRole("organizer", "admin"), as
     const ticketId = String(p?.ticketId || "");
     const at = String(p?.at || "");
     if (!ticketId || !at) continue;
+    // L'horodatage vient de l'appareil : il doit être une vraie date, pas dans le futur (marge
+    // pour une horloge de téléphone qui avance). Il est écrit tel quel dans la base.
+    const atMs = Date.parse(at);
+    if (!Number.isFinite(atMs) || atMs > Date.now() + 10 * 60 * 1000) {
+      conflits.push({ ticketId, reason: "invalid-date", attemptedAt: at.slice(0, 40) });
+      continue;
+    }
 
     const { data: t } = await supabase
       .from("tickets")
-      .select("id, event_id, scanned, scanned_at, scanned_device")
+      .select("id, event_id, scanned, scanned_at, scanned_device, transaction_ref")
       .eq("id", ticketId)
       .maybeSingle();
     if (!t) continue;
@@ -368,6 +400,14 @@ router.post("/api/scan/sync", requireAuth, requireRole("organizer", "admin"), as
     if (authUser.role !== "admin") {
       const { data: evt } = await supabase.from("events").select("organizer_id").eq("id", t.event_id).maybeSingle();
       if (!evt || evt.organizer_id !== authUser.id) continue;
+    }
+
+    // Même règle qu'au scan en ligne : un billet dont le paiement n'est pas confirmé n'ouvre pas
+    // l'entrée. Sans ce refus, un passage « hors ligne » le marquait scanné, et l'acheteur —
+    // une fois son paiement abouti — se voyait ensuite refuser son propre billet.
+    if (String(t.transaction_ref || "").startsWith("PENDING-")) {
+      conflits.push({ ticketId: t.id, reason: "unpaid", attemptedAt: at });
+      continue;
     }
 
     if (t.scanned) {
