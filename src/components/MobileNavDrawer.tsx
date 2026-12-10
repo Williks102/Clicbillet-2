@@ -204,6 +204,18 @@ export default function MobileNavDrawer({ user, activeTab, setActiveTab, onLogou
                   <span>Espace Prestataire</span>
                 </button>
               )}
+
+              {/* Cf. Navbar : seul accès web au profil (mot de passe, double authentification). */}
+              <button
+                id="mobile-nav-profile-btn"
+                onClick={() => go("profile")}
+                className={`flex w-full items-center space-x-3 rounded-xl px-3 py-3 text-sm font-bold transition-colors ${
+                  activeTab === "profile" ? "bg-orange-50 text-orange-600" : "text-gray-600 hover:bg-gray-50"
+                }`}
+              >
+                <UserIcon className="h-4.5 w-4.5" />
+                <span>Mon profil</span>
+              </button>
             </>
           )}
         </nav>

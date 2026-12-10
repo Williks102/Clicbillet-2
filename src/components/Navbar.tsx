@@ -192,6 +192,23 @@ export default function Navbar({ user, onLogout, activeTab, setActiveTab, onOpen
                   </button>
                 )}
 
+                {/* Accès au profil : c'est là que se règlent le mot de passe et la double
+                    authentification. Sans ce lien, la page n'était joignable que depuis
+                    l'application mobile native — un administrateur sur le web ne pouvait donc
+                    pas activer le second facteur que le serveur lui impose désormais. */}
+                <button
+                  id="tab-profile-btn"
+                  onClick={() => setActiveTab("profile")}
+                  className={`flex items-center space-x-1.5 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+                    activeTab === "profile"
+                      ? "bg-orange-50 text-orange-600"
+                      : "text-gray-600 hover:bg-gray-50 hover:text-gray-900"
+                  }`}
+                >
+                  <UserIcon className="h-4 w-4" />
+                  <span>Mon profil</span>
+                </button>
+
                 {/* User Information */}
                 <div className="hidden items-center space-x-1.5 rounded-lg bg-gray-50 px-2.5 py-1.5 text-xs font-semibold text-gray-700 md:flex">
                   <UserIcon className="h-3.5 w-3.5 text-gray-400" />
