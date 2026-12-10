@@ -182,6 +182,16 @@ export default function App() {
     return () => { cancelled = true; };
   }, []);
 
+  // Espaces réservés (/mes-billets, /organisateur, /supervision, /profil...) ouverts sans session :
+  // aucun contenu n'est rendu pour un visiteur anonyme, ce qui laissait une page blanche. On
+  // l'envoie vers la connexion. Seul l'affichage change : l'accès aux données reste verrouillé
+  // côté serveur.
+  useEffect(() => {
+    if (sessionLoading || user || authModalVisible) return;
+    const ESPACES_PRIVES = ["client-dashboard", "organizer-dashboard", "admin-dashboard", "profile", "scanner", "vendor-dashboard"];
+    if (ESPACES_PRIVES.includes(activeTab)) openAuthScreen("login");
+  }, [sessionLoading, user, activeTab, authModalVisible]);
+
   // Navigation par la barre de navigation, le tiroir mobile ou le pied de page.
   //
   // Elle DOIT refermer l'écran d'authentification : celui-ci occupe la zone principale à la
@@ -590,6 +600,9 @@ export default function App() {
               setResetToken(null);
               setCheckoutEvent(null);
               setPendingEvent(null);
+              // Annuler la connexion depuis un espace réservé ramène à l'accueil, sinon
+              // l'écran de connexion se rouvrirait aussitôt.
+              if (!user) setActiveTab("home");
             }}
           />
         ) : (
