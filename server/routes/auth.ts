@@ -910,6 +910,16 @@ router.post("/api/auth/mfa/enroll", requireAuth, requireRole("organizer", "admin
       return res.status(401).json({ error: "Session invalide." });
     }
 
+    // Une tentative abandonnée (QR scanné mais code jamais validé) laisse un facteur « unverified »
+    // qui bloque toute nouvelle inscription ("friendly name already exists"). On les purge : ils ne
+    // protègent rien (jamais validés) et le retrait est possible au niveau AAL1.
+    const { data: facteurs } = await client.auth.mfa.listFactors();
+    for (const f of facteurs?.all ?? []) {
+      if (f.factor_type === "totp" && f.status === "unverified") {
+        await client.auth.mfa.unenroll({ factorId: f.id });
+      }
+    }
+
     const { data, error } = await client.auth.mfa.enroll({ factorType: "totp", friendlyName: "ClicBillet" });
     if (error) {
       return res.status(400).json({ error: error.message });
