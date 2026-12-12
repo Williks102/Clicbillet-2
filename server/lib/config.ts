@@ -288,3 +288,8 @@ export const SUPABASE_REALTIME_ORIGINS = SUPABASE_HOST
 // dans Vercel le temps de réparer, puis à retirer. Elle n'est pas lue ailleurs.
 export const ADMIN_REQUIRE_MFA = process.env.ADMIN_REQUIRE_MFA !== "false";
 
+
+// Version minimale de l'app mobile acceptée (mise à jour forcée, commandement 22 du guide).
+// Format « 1.4.0 ». Vide ou « 0.0.0 » = aucune exigence. À relever après un correctif de sécurité
+// pour que les anciennes installations soient invitées à se mettre à jour.
+export const APP_MIN_VERSION = (process.env.APP_MIN_VERSION || "0.0.0").trim();
