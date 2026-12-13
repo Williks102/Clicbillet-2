@@ -293,3 +293,8 @@ export const ADMIN_REQUIRE_MFA = process.env.ADMIN_REQUIRE_MFA !== "false";
 // Format « 1.4.0 ». Vide ou « 0.0.0 » = aucune exigence. À relever après un correctif de sécurité
 // pour que les anciennes installations soient invitées à se mettre à jour.
 export const APP_MIN_VERSION = (process.env.APP_MIN_VERSION || "0.0.0").trim();
+
+// Vente de livres (produits « pickup » à retirer et « digital » à télécharger). Désactivée par
+// défaut : tant que la variable n'est pas à "true", aucun produit de ce type ne peut être créé,
+// et la billetterie se comporte exactement comme avant.
+export const BOOKS_ENABLED = process.env.BOOKS_ENABLED === "true";

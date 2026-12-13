@@ -266,7 +266,8 @@ export async function sendExistingAccountNoticeEmail(user: { email: string; name
 // --- Acheteur : confirmation de billet(s) ---
 // Une commande peut regrouper plusieurs billets (un QR code par billet, cf. /api/checkout) :
 // on envoie UN SEUL email par commande listant tous les QR codes, plutôt qu'un email par billet.
-export function buildTicketConfirmationHtml(order: { buyerName: string; eventTitle: string; eventDate: string; eventTime: string; eventVenue: string; tickets: { tier: string; qrCodeData: string }[] }): string {
+export function buildTicketConfirmationHtml(order: { buyerName: string; eventTitle: string; eventDate: string; eventTime: string; eventVenue: string; tickets: { tier: string; qrCodeData: string }[]; productType?: string; pickupUntil?: string | null }): string {
+  const retrait = order.productType === "pickup";
   // Anti-fraude : le QR code réel n'est envoyé par email que s'il est déjà déverrouillé (achat
   // fait à moins de 4h de l'événement). Sinon, on renvoie l'acheteur vers son espace client, où
   // le QR code n'apparaîtra qu'à l'approche de l'événement (cf. GET /api/my-tickets).
@@ -292,7 +293,7 @@ export function buildTicketConfirmationHtml(order: { buyerName: string; eventTit
     const body = unlocked
       ? `
         <img src="https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=${encodeURIComponent(t.qrCodeData)}" alt="QR Code billet ${i + 1}" width="220" height="220" style="border-radius:8px;" />
-        <p style="margin:12px 0 0; font-size:11px; color:#9ca3af;">Valable une seule fois — présentez-le à l'entrée</p>
+        <p style="margin:12px 0 0; font-size:11px; color:#9ca3af;">${retrait ? "Valable une seule fois — présentez-le au point de retrait" : "Valable une seule fois — présentez-le à l'entrée"}</p>
       `
       : `
         <div style="width:220px; height:220px; margin:0 auto; border-radius:8px; background-color:#f3f4f6; display:flex; align-items:center; justify-content:center;">
@@ -313,14 +314,23 @@ export function buildTicketConfirmationHtml(order: { buyerName: string; eventTit
     `;
   }).join("");
 
-  const details = infoCard([
-    { label: "Événement", value: h(order.eventTitle) },
-    { label: "Date", value: `${formatEventDateFr(order.eventDate)} à ${h(order.eventTime)}` },
-    { label: "Lieu", value: h(order.eventVenue) },
-    { label: "Billets", value: String(order.tickets.length) }
-  ]);
+  const details = retrait
+    ? infoCard([
+        { label: "Livre", value: h(order.eventTitle) },
+        { label: "Retrait jusqu'au", value: order.pickupUntil ? h(formatEventDateFr(order.pickupUntil)) : "—" },
+        { label: "Point de retrait", value: h(order.eventVenue) },
+        { label: "Exemplaire", value: String(order.tickets.length) }
+      ])
+    : infoCard([
+        { label: "Événement", value: h(order.eventTitle) },
+        { label: "Date", value: `${formatEventDateFr(order.eventDate)} à ${h(order.eventTime)}` },
+        { label: "Lieu", value: h(order.eventVenue) },
+        { label: "Billets", value: String(order.tickets.length) }
+      ]);
 
-  const intro = unlocked
+  const intro = retrait
+    ? `<p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">Présentez ce QR code au point de retrait pour recevoir votre livre :</p>`
+    : unlocked
     ? `<p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">Présentez le QR code correspondant à chaque billet à l'entrée (1 QR code = 1 personne) :</p>`
     : `<p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">Pour éviter toute fraude par capture d'écran, votre QR code ne sera visible que quelques heures avant l'événement, sur votre espace client :</p>`;
 
@@ -330,7 +340,7 @@ export function buildTicketConfirmationHtml(order: { buyerName: string; eventTit
     </p>
   `;
 
-  return emailLayout(order.tickets.length > 1 ? "Vos billets sont confirmés !" : "Votre billet est confirmé !", `
+  return emailLayout(retrait ? "Votre livre est réservé !" : (order.tickets.length > 1 ? "Vos billets sont confirmés !" : "Votre billet est confirmé !"), `
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(order.buyerName)},</p>
     <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">Merci pour votre achat. Voici les détails de votre commande :</p>
     ${details}
@@ -340,10 +350,10 @@ export function buildTicketConfirmationHtml(order: { buyerName: string; eventTit
   `);
 }
 
-export async function sendTicketEmail(order: { buyerEmail: string; buyerName: string; eventTitle: string; eventDate: string; eventTime: string; eventVenue: string; tickets: { tier: string; qrCodeData: string }[] }): Promise<void> {
+export async function sendTicketEmail(order: { buyerEmail: string; buyerName: string; eventTitle: string; eventDate: string; eventTime: string; eventVenue: string; tickets: { tier: string; qrCodeData: string }[]; productType?: string; pickupUntil?: string | null }): Promise<void> {
   await sendEmail({
     to: order.buyerEmail,
-    subject: `Vos billets pour ${order.eventTitle}`,
+    subject: order.productType === "pickup" ? `Votre livre « ${order.eventTitle} » est réservé` : `Vos billets pour ${order.eventTitle}`,
     html: buildTicketConfirmationHtml(order)
   });
 }
@@ -856,5 +866,33 @@ export async function sendVendorLeadEmail(lead: VendorLeadPayload): Promise<void
     to: lead.vendorEmail,
     subject: `Nouvelle demande de devis — ${lead.senderName}`,
     html: buildVendorLeadHtml(lead)
+  });
+}
+
+
+// --- Livre numérique : lien de téléchargement ---
+// Le lien mène à une PAGE (sans effet) puis, d'un clic, au téléchargement : certains
+// antivirus et clients mail ouvrent automatiquement les liens d'un message, ce qui épuiserait
+// sinon les téléchargements autorisés avant que l'acheteur n'ait rien vu.
+export function buildBookDeliveryHtml(order: { buyerName: string; title: string; pageUrl: string; validityDays: number; maxDownloads: number }): string {
+  return emailLayout("Votre livre est prêt !", `
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 14px;">Bonjour ${h(order.buyerName)},</p>
+    <p style="font-size:14px; line-height:1.6; color:#374151; margin:0 0 20px;">Merci pour votre achat de <strong>${h(order.title)}</strong>. Votre livre est disponible au téléchargement :</p>
+    <p style="text-align:center; margin:8px 0 20px;">
+      <a href="${h(order.pageUrl)}" style="display:inline-block; background-color:#ea580c; color:#ffffff; font-size:14px; font-weight:bold; padding:12px 26px; border-radius:8px; text-decoration:none;">Télécharger mon livre</a>
+    </p>
+    ${infoCard([
+      { label: "Lien valable", value: `${order.validityDays} jours` },
+      { label: "Téléchargements", value: `${order.maxDownloads} maximum` }
+    ])}
+    <p style="font-size:12px; line-height:1.6; color:#6b7280; margin:16px 0 0;">Ce lien est personnel : ne le partagez pas. Si vous le perdez ou s'il expire, demandez-en un nouveau depuis la page du livre avec votre adresse e-mail d'achat.</p>
+  `);
+}
+
+export async function sendBookDeliveryEmail(order: { buyerEmail: string; buyerName: string; title: string; pageUrl: string; validityDays: number; maxDownloads: number }): Promise<void> {
+  await sendEmail({
+    to: order.buyerEmail,
+    subject: `Votre livre « ${order.title} » est disponible`,
+    html: buildBookDeliveryHtml(order)
   });
 }

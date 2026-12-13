@@ -126,6 +126,7 @@ router.get("/api/events", async (req: express.Request, res: express.Response) =>
         organizerName: e.organizer_name,
         organizerAlias: organizerAliasById[e.organizer_id] || null,
         status: e.status || "approved",
+        productType: e.product_type || "event",
         scheduledOnsale: e.scheduled_onsale,
         ticketsSoldByTier: tierSoldByEvent[e.id] || {}
       }));
@@ -319,6 +320,7 @@ router.get("/api/organizers/:alias", async (req: express.Request, res: express.R
 router.post("/api/events", requireAuth, requireRole("organizer", "admin"), validateEvent, async (req: express.Request, res: express.Response) => {
   const authUser = (req as any).user;
   const { title, description, date, time, endDate, endTime, price, ticketTypes, venue, category, banner, totalTickets, organizerName, scheduledOnsale, passDesign } = req.body;
+  const productType: string = req.body.productType || "event";
   // Un organisateur ne peut créer un événement que pour lui-même ; un admin peut le créer
   // au nom d'un organisateur précis (organizerId du body), sinon pour lui-même par défaut.
   const organizerId = authUser.role === "admin" ? (req.body.organizerId || authUser.id) : authUser.id;
@@ -355,10 +357,20 @@ router.post("/api/events", requireAuth, requireRole("organizer", "admin"), valid
           organizer_name: organizerName || "Organisateur ClicBillet",
           status: 'pending',
           scheduled_onsale: Boolean(scheduledOnsale),
-          pass_design: passDesign ?? PASS_DESIGN_PAR_DEFAUT
+          pass_design: passDesign ?? PASS_DESIGN_PAR_DEFAUT,
+          // Colonne ajoutée seulement pour les livres : une base sans la migration continue de
+          // créer des événements normalement.
+          ...(productType !== "event" ? { product_type: productType } : {})
         })
         .select()
         .single();
+
+      // Un livre ne doit jamais être créé « sans son type » par le repli ci-dessous : il
+      // deviendrait un événement ordinaire (QR masqué, date de fin implicite…).
+      if (error && productType !== "event") {
+        console.error("[Supabase Error] Création d'un produit livre :", error.message);
+        return res.status(503).json({ error: "Création impossible pour le moment (la migration « produits-livres » est-elle appliquée ?)." });
+      }
 
       // Repli pour les bases antérieures aux migrations : 'status' (section 5),
       // 'end_date'/'end_time' (section 20) ou 'pass_design' (section 29). On réinsère sans
@@ -411,6 +423,7 @@ router.post("/api/events", requireAuth, requireRole("organizer", "admin"), valid
         organizerId: data.organizer_id,
         organizerName: data.organizer_name,
         scheduledOnsale: data.scheduled_onsale,
+        productType: data.product_type || "event",
         passDesign: fusionnerPassDesign(data.pass_design)
       };
 
@@ -434,6 +447,7 @@ router.post("/api/events", requireAuth, requireRole("organizer", "admin"), valid
     venue,
     category,
     categorySlug: req.body.categorySlug,
+    productType,
     banner: bannerUrl,
     ticketsSold: 0,
     totalTickets: Number(totalTickets),
@@ -521,7 +535,8 @@ router.get("/api/events/:id/pass-design", requireAuth, requireRole("organizer", 
 router.put("/api/events/:id", requireAuth, requireRole("organizer", "admin"), validateEvent, async (req: express.Request, res: express.Response) => {
   const authUser = (req as any).user;
   const { id } = req.params;
-  const { title, description, date, time, endDate, endTime, price, ticketTypes, venue, category, banner, totalTickets, scheduledOnsale, passDesign } = req.body;
+  const { title, description, endDate, endTime, price, ticketTypes, venue, category, banner, totalTickets, scheduledOnsale, passDesign } = req.body;
+  let { date, time } = req.body;
 
   if (!title || !date || !time || isNaN(price) || !venue || !category || !totalTickets) {
     return res.status(400).json({ error: "Veuillez remplir tous les champs obligatoires correctement." });
@@ -543,6 +558,18 @@ router.put("/api/events/:id", requireAuth, requireRole("organizer", "admin"), va
       // fourni par le client (qui pourrait sinon usurper n'importe quel organisateur).
       if (authUser.role !== "admin" && originalEvent.organizer_id !== authUser.id) {
         return res.status(403).json({ error: "Vous n'êtes pas autorisé à modifier cet événement." });
+      }
+
+      // Le type de produit ne change jamais après la création. Pour un livre, la date de mise
+      // en vente d'origine est conservée : la recalculer à chaque modification déplacerait
+      // la fenêtre de scan.
+      const typeOriginal: string = originalEvent.product_type || "event";
+      if ((req.body.productType || "event") !== typeOriginal) {
+        return res.status(409).json({ error: "Le type de produit ne peut pas être modifié." });
+      }
+      if (typeOriginal !== "event") {
+        date = originalEvent.date;
+        time = originalEvent.time;
       }
 
       const refusTarifs = refusModificationTarifs(
