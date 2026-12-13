@@ -23,6 +23,10 @@
       "dest": "server.ts"
     },
     {
+      "src": "/telecharger/([^/]+)",
+      "dest": "server.ts"
+    },
+    {
       "src": "/(.*)",
       "headers": {
         "X-Frame-Options": "DENY",

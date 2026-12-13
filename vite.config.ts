@@ -68,6 +68,10 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,svg,woff2}'],
+          // Sans cette liste, le service worker répond par l'index.html du SPA à toute navigation
+          // (y compris /api/... et la page de téléchargement des livres /telecharger/...) et
+          // l'adresse ouvre alors la page d'accueil au lieu d'atteindre le serveur.
+          navigateFallbackDenylist: [/^\/api\//, /^\/telecharger\//, /^\/e\//],
           runtimeCaching: [
             {
               // Events list: network-first, fallback to cache (5 min TTL)
