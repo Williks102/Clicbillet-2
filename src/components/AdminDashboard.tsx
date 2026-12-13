@@ -216,6 +216,15 @@ export default function AdminDashboard({ user, onOpenProfile }: AdminDashboardPr
     } catch (err: any) { alert(err.message); }
   }
 
+  async function handleViewDigitalFile(id: string) {
+    try {
+      const response = await authFetch(`/api/admin/events/${id}/digital-asset-url`, {});
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.url) throw new Error(data.error || "Fichier introuvable.");
+      window.open(data.url, "_blank", "noopener,noreferrer");
+    } catch (err: any) { alert(err.message); }
+  }
+
   async function handleUpdatePayout(id: string, status: "completed" | "rejected") {
     if (!confirm(`Marquer ce retrait comme ${status} ?`)) return;
     try {
@@ -428,6 +437,11 @@ export default function AdminDashboard({ user, onOpenProfile }: AdminDashboardPr
   function eventActionButtons(evt: Event) {
     return (
       <>
+        {evt.productType === "digital" && (
+          <button onClick={() => handleViewDigitalFile(evt.id)} className="bg-blue-50 hover:bg-blue-100 text-blue-600 px-2.5 py-1.5 text-[10px] font-bold uppercase rounded-md transition" title="Voir le fichier du livre">
+            Fichier
+          </button>
+        )}
         {evt.status === "pending" && (
           <>
             <button onClick={() => handleUpdateEventStatus(evt.id, "approved")} className="bg-emerald-50 hover:bg-emerald-100 text-emerald-600 px-2.5 py-1.5 text-[10px] font-bold uppercase rounded-md transition" title="Approuver">

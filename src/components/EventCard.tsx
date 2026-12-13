@@ -1,4 +1,4 @@
-import { Calendar, Clock, MapPin, Ticket, User as UserIcon } from "lucide-react";
+import { BookOpen, Calendar, Clock, MapPin, Ticket, User as UserIcon } from "lucide-react";
 import { Event } from "../types";
 import { getSaleState, formatSaleWindowLabel } from "../lib/ticketTier";
 
@@ -97,25 +97,47 @@ export default function EventCard({ event: evt, onViewEvent, userRole, onViewOrg
         )}
 
         <div className="space-y-2 text-sm text-gray-600">
-          <div className="flex items-center space-x-2">
-            <Calendar className="h-4 w-4 shrink-0 text-orange-500" />
-            <span className="font-semibold">
-              {new Date(evt.date).toLocaleDateString("fr-FR", {
-                weekday: "long",
-                year: "numeric",
-                month: "long",
-                day: "numeric",
-              })}
-            </span>
-          </div>
-          <div className="flex items-center space-x-2">
-            <Clock className="h-4 w-4 shrink-0 text-orange-500" />
-            <span className="font-semibold">{evt.time}</span>
-          </div>
-          <div className="flex items-center space-x-2">
-            <MapPin className="h-4 w-4 shrink-0 text-orange-500" />
-            <span className="truncate font-semibold">{evt.venue}</span>
-          </div>
+          {evt.productType === "digital" ? (
+            <div className="flex items-center space-x-2">
+              <BookOpen className="h-4 w-4 shrink-0 text-orange-500" />
+              <span className="font-semibold">Livre numérique · téléchargement immédiat</span>
+            </div>
+          ) : evt.productType === "pickup" ? (
+            <>
+              <div className="flex items-center space-x-2">
+                <BookOpen className="h-4 w-4 shrink-0 text-orange-500" />
+                <span className="font-semibold">
+                  Retrait jusqu'au {evt.endDate ? new Date(evt.endDate).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" }) : "—"}
+                </span>
+              </div>
+              <div className="flex items-center space-x-2">
+                <MapPin className="h-4 w-4 shrink-0 text-orange-500" />
+                <span className="truncate font-semibold">{evt.venue}</span>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center space-x-2">
+                <Calendar className="h-4 w-4 shrink-0 text-orange-500" />
+                <span className="font-semibold">
+                  {new Date(evt.date).toLocaleDateString("fr-FR", {
+                    weekday: "long",
+                    year: "numeric",
+                    month: "long",
+                    day: "numeric",
+                  })}
+                </span>
+              </div>
+              <div className="flex items-center space-x-2">
+                <Clock className="h-4 w-4 shrink-0 text-orange-500" />
+                <span className="font-semibold">{evt.time}</span>
+              </div>
+              <div className="flex items-center space-x-2">
+                <MapPin className="h-4 w-4 shrink-0 text-orange-500" />
+                <span className="truncate font-semibold">{evt.venue}</span>
+              </div>
+            </>
+          )}
         </div>
 
         <p className="text-sm text-gray-500">

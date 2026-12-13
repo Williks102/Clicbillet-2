@@ -775,6 +775,17 @@ router.patch("/api/admin/events/:id/status", async (req: express.Request, res: e
   const adminClient = supabaseAdmin;
   if (adminClient) {
     try {
+      // Un livre numérique ne s'approuve pas sans fichier rattaché : sinon des acheteurs
+      // paieraient un produit qu'on ne pourrait pas leur livrer.
+      if (status === "approved") {
+        const { data: cible } = await adminClient.from("events").select("product_type").eq("id", id).maybeSingle();
+        if (cible?.product_type === "digital") {
+          const { data: fichier } = await adminClient.from("digital_assets").select("id").eq("event_id", id).maybeSingle();
+          if (!fichier) {
+            return res.status(409).json({ error: "Ce livre numérique n'a pas de fichier : impossible de l'approuver." });
+          }
+        }
+      }
       const { data: updatedEvent, error } = await adminClient.from("events").update({ status }).eq("id", id).select().maybeSingle();
       if (error) {
          if (error.message.includes('status')) {

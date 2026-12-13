@@ -76,6 +76,9 @@ export interface Event {
   organizerName: string;
   organizerAlias?: string | null; // Alias public (page /o/:alias) — absent si l'organisateur n'en a pas défini
   status?: "pending" | "approved" | "rejected";
+  // « event » (défaut) : billetterie classique ; « pickup » : livre papier à retirer ;
+  // « digital » : livre numérique à télécharger. Absent = « event ».
+  productType?: "event" | "pickup" | "digital";
   scheduledOnsale?: boolean;
   commissionRate?: number | null; // Taux négocié pour cet événement (null = taux plateforme par défaut)
   // Habillage du pass remis à l'acheteur. Absent du catalogue public (logo et image de fond
@@ -144,6 +147,7 @@ export interface Ticket {
   purchaseDate: string;
   quantity: number;
   paymentStatus?: 'pending' | 'paid' | 'failed';
+  productType?: 'event' | 'pickup' | 'digital';
   // Habillage hérité de l'événement (cf. GET /api/my-tickets) : porté par l'événement et non
   // figé à l'achat, pour qu'une retouche des couleurs s'applique aussi aux billets déjà vendus.
   passDesign?: PassDesign | null;

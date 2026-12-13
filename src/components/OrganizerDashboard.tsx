@@ -215,6 +215,14 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
 
   // Event Editing States
   const [editingEvent, setEditingEvent] = useState<Event | null>(null);
+  // Vente de livres : proposée seulement quand le serveur l'a activée (BOOKS_ENABLED).
+  const [booksEnabled, setBooksEnabled] = useState(false);
+  const [productType, setProductType] = useState<"event" | "pickup" | "digital">("event");
+  const [bookFile, setBookFile] = useState<File | null>(null);
+  const [rightsConfirmed, setRightsConfirmed] = useState(false);
+  useEffect(() => {
+    fetch("/api/app-config").then((r) => r.json()).then((c) => setBooksEnabled(c?.booksEnabled === true)).catch(() => {});
+  }, []);
   const [editTitle, setEditTitle] = useState("");
   const [editDescription, setEditDescription] = useState("");
   const [editDate, setEditDate] = useState("");
@@ -612,6 +620,25 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
   }
 
   // Handle building new Event
+  async function televerserLivre(eventId: string, fichier: File, droits: boolean) {
+    const initRes = await authFetch(`/api/organizer/events/${eventId}/digital-asset/init`, { method: "POST" });
+    const init = await initRes.json().catch(() => ({}));
+    if (!initRes.ok) throw new Error(init.error || "Envoi indisponible.");
+    // Même corps que la bibliothèque Supabase (uploadToSignedUrl) : FormData PUT sur l'URL signée.
+    const corps = new FormData();
+    corps.append("cacheControl", "3600");
+    corps.append("", fichier);
+    const upRes = await fetch(init.signedUrl, { method: "PUT", body: corps, headers: { "x-upsert": "false" } });
+    if (!upRes.ok) throw new Error("L'envoi du fichier a échoué.");
+    const finRes = await authFetch(`/api/organizer/events/${eventId}/digital-asset/finalize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: init.path, rightsConfirmed: droits }),
+    });
+    const fin = await finRes.json().catch(() => ({}));
+    if (!finRes.ok) throw new Error(fin.error || "Fichier refusé.");
+  }
+
   async function handleCreateEvent(e: React.FormEvent) {
     e.preventDefault();
     setFormError(null);
@@ -621,7 +648,14 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
     const bannerPath = customBannerUrl.trim() !== "" ? customBannerUrl.trim() : selectedBanner;
     const cleanedTiers = nettoyerTarifs(ticketTypes, Number(price) || 0);
 
+    if (productType === "digital" && (!bookFile || !rightsConfirmed)) {
+      setFormError("Choisissez le fichier du livre (PDF ou ePub) et confirmez que vous détenez les droits de diffusion.");
+      setSubmitting(false);
+      return;
+    }
+
     const payload = {
+      productType,
       title,
       description,
       date,
@@ -656,9 +690,23 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
         throw new Error(data.error || `Erreur serveur (${response.status}).`);
       }
 
+      // Livre numérique : envoi du fichier, directement vers le stockage privé (une requête vers
+      // le serveur est plafonnée à ~4,5 Mo), puis validation par le serveur.
+      if (productType === "digital" && bookFile && data?.id) {
+        try {
+          await televerserLivre(data.id, bookFile, rightsConfirmed);
+        } catch (uploadErr: any) {
+          onEventCreated();
+          throw new Error(`Le produit a été créé mais le fichier n'a pas été accepté : ${uploadErr.message}. Il ne sera pas publié tant qu'un fichier valide n'est pas rattaché.`);
+        }
+      }
+
       // Success
       setFormSuccess(true);
       onEventCreated(); // refresh data
+      setProductType("event");
+      setBookFile(null);
+      setRightsConfirmed(false);
       
       // Clear fields
       setTitle("");
@@ -1107,6 +1155,22 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
           {/* Form grid values */}
           <div className="grid min-w-0 grid-cols-1 gap-5 sm:grid-cols-2">
             
+            {booksEnabled && (
+              <div className="space-y-1 sm:col-span-2">
+                <label className="text-xs font-bold text-gray-700">Type de produit</label>
+                <select
+                  id="orga-product-type"
+                  value={productType}
+                  onChange={(e) => setProductType(e.target.value as "event" | "pickup" | "digital")}
+                  className="w-full rounded-xl border border-gray-200 bg-white py-3 px-4 text-xs outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-100 text-gray-700"
+                >
+                  <option value="event">Événement (billets)</option>
+                  <option value="pickup">Livre papier à retirer</option>
+                  <option value="digital">Livre numérique (PDF / ePub)</option>
+                </select>
+              </div>
+            )}
+
             <div className="space-y-1 sm:col-span-2">
               <label className="text-xs font-bold text-gray-700">Titre de l'événement</label>
               <input
@@ -1130,63 +1194,112 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
               />
             </div>
 
-            <div className="space-y-1">
-              <label className="text-xs font-bold text-gray-700">Date</label>
-              <input
-                type="date"
-                required
-                value={date}
-                onChange={(e) => setDate(e.target.value)}
-                className="w-full rounded-xl border border-gray-200 py-3 px-4 text-xs outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-100 text-gray-700"
-              />
-            </div>
+            {productType === "pickup" && (
+              <>
+                <div className="space-y-1">
+                  <label className="text-xs font-bold text-gray-700">Retrait possible jusqu'au</label>
+                  <input
+                    type="date"
+                    required
+                    min={new Date().toISOString().slice(0, 10)}
+                    value={endDate}
+                    onChange={(e) => setEndDate(e.target.value)}
+                    className="w-full rounded-xl border border-gray-200 py-3 px-4 text-xs outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-100 text-gray-700"
+                  />
+                </div>
+                <p className="sm:col-span-2 -mt-1 text-[11px] font-medium text-gray-500">
+                  Le QR code de l'acheteur est visible dès l'achat et reste valable jusqu'à cette date (23 h 59). Un exemplaire par commande.
+                </p>
+              </>
+            )}
 
-            <div className="space-y-1">
-              <label className="text-xs font-bold text-gray-700">Heure de début</label>
-              <input
-                type="time"
-                required
-                value={time}
-                onChange={(e) => setTime(e.target.value)}
-                className="w-full rounded-xl border border-gray-200 py-3 px-4 text-xs outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-100 text-gray-700"
-              />
-            </div>
+            {productType === "digital" && (
+              <div className="space-y-2 sm:col-span-2 rounded-xl border border-orange-100 bg-orange-50/50 p-4">
+                <label className="text-xs font-bold text-gray-700" htmlFor="orga-book-file">Fichier du livre (PDF ou ePub, 25 Mo maximum)</label>
+                <input
+                  id="orga-book-file"
+                  type="file"
+                  accept=".pdf,.epub,application/pdf,application/epub+zip"
+                  onChange={(e) => setBookFile(e.target.files?.[0] ?? null)}
+                  className="block w-full text-xs text-gray-700"
+                />
+                <label className="flex items-start gap-2 text-[11px] font-semibold text-gray-700">
+                  <input
+                    id="orga-book-rights"
+                    type="checkbox"
+                    checked={rightsConfirmed}
+                    onChange={(e) => setRightsConfirmed(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>Je certifie détenir les droits de diffusion et de vente de ce livre.</span>
+                </label>
+                <p className="text-[11px] font-medium text-gray-500">
+                  Le fichier est vérifié, stocké de façon privée et examiné par l'équipe avant publication. L'acheteur reçoit un lien personnel après paiement (7 jours, 5 téléchargements).
+                </p>
+              </div>
+            )}
 
-            {/* Fin de l'événement : c'est elle qui ferme la fenêtre de scan. La laisser vide
-                revient à accepter la durée forfaitaire par défaut. Si l'organisateur ne saisit
-                qu'une heure de fin, on complète la date par celle du début (cas le plus courant). */}
+            {productType === "event" && (
+              <>
             <div className="space-y-1">
-              <label className="text-xs font-bold text-gray-700">
-                Date de fin <span className="font-semibold text-gray-400">(facultatif)</span>
-              </label>
-              <input
-                type="date"
-                min={date || undefined}
-                value={endDate}
-                onChange={(e) => setEndDate(e.target.value)}
-                className="w-full rounded-xl border border-gray-200 py-3 px-4 text-xs outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-100 text-gray-700"
-              />
-            </div>
+                <label className="text-xs font-bold text-gray-700">Date</label>
+                <input
+                  type="date"
+                  required
+                  value={date}
+                  onChange={(e) => setDate(e.target.value)}
+                  className="w-full rounded-xl border border-gray-200 py-3 px-4 text-xs outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-100 text-gray-700"
+                />
+              </div>
 
-            <div className="space-y-1">
-              <label className="text-xs font-bold text-gray-700">
-                Heure de fin <span className="font-semibold text-gray-400">(facultatif)</span>
-              </label>
-              <input
-                type="time"
-                value={endTime}
-                onChange={(e) => {
-                  setEndTime(e.target.value);
-                  if (e.target.value && !endDate) setEndDate(date);
-                }}
-                className="w-full rounded-xl border border-gray-200 py-3 px-4 text-xs outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-100 text-gray-700"
-              />
-            </div>
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-gray-700">Heure de début</label>
+                <input
+                  type="time"
+                  required
+                  value={time}
+                  onChange={(e) => setTime(e.target.value)}
+                  className="w-full rounded-xl border border-gray-200 py-3 px-4 text-xs outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-100 text-gray-700"
+                />
+              </div>
 
-            <p className="sm:col-span-2 -mt-1 text-[11px] font-medium text-gray-500">
-              Les billets cessent d'être scannables {EVENT_SCAN_GRACE_HOURS} h après la fin.
-              Sans fin renseignée, l'événement est considéré comme durant {EVENT_DEFAULT_DURATION_HOURS} h.
-            </p>
+              {/* Fin de l'événement : c'est elle qui ferme la fenêtre de scan. La laisser vide
+                  revient à accepter la durée forfaitaire par défaut. Si l'organisateur ne saisit
+                  qu'une heure de fin, on complète la date par celle du début (cas le plus courant). */}
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-gray-700">
+                  Date de fin <span className="font-semibold text-gray-400">(facultatif)</span>
+                </label>
+                <input
+                  type="date"
+                  min={date || undefined}
+                  value={endDate}
+                  onChange={(e) => setEndDate(e.target.value)}
+                  className="w-full rounded-xl border border-gray-200 py-3 px-4 text-xs outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-100 text-gray-700"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-gray-700">
+                  Heure de fin <span className="font-semibold text-gray-400">(facultatif)</span>
+                </label>
+                <input
+                  type="time"
+                  value={endTime}
+                  onChange={(e) => {
+                    setEndTime(e.target.value);
+                    if (e.target.value && !endDate) setEndDate(date);
+                  }}
+                  className="w-full rounded-xl border border-gray-200 py-3 px-4 text-xs outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-100 text-gray-700"
+                />
+              </div>
+
+              <p className="sm:col-span-2 -mt-1 text-[11px] font-medium text-gray-500">
+                Les billets cessent d'être scannables {EVENT_SCAN_GRACE_HOURS} h après la fin.
+                Sans fin renseignée, l'événement est considéré comme durant {EVENT_DEFAULT_DURATION_HOURS} h.
+              </p>
+              </>
+            )}
 
             <div className="space-y-1">
               <label className="text-xs font-bold text-gray-700">Prix de base (Franc CFA - XOF)</label>
@@ -1367,17 +1480,19 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
               </p>
             </div>
 
-            <div className="space-y-1">
-              <label className="text-xs font-bold text-gray-700">Lieu (Salle, Ville)</label>
-              <input
-                type="text"
-                required
-                placeholder="Ex : Palais de la Culture, Treichville, Abidjan"
-                value={venue}
-                onChange={(e) => setVenue(e.target.value)}
-                className="w-full rounded-xl border border-gray-200 py-3 px-4 text-xs outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-100 placeholder:text-gray-400"
-              />
-            </div>
+            {productType !== "digital" && (
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-gray-700">{productType === "pickup" ? "Point de retrait (adresse)" : "Lieu (Salle, Ville)"}</label>
+                <input
+                  type="text"
+                  required
+                  placeholder={productType === "pickup" ? "Ex : Librairie de France, Plateau, Abidjan" : "Ex : Palais de la Culture, Treichville, Abidjan"}
+                  value={venue}
+                  onChange={(e) => setVenue(e.target.value)}
+                  className="w-full rounded-xl border border-gray-200 py-3 px-4 text-xs outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-100 placeholder:text-gray-400"
+                />
+              </div>
+            )}
 
             <div className="space-y-1">
               <label className="text-xs font-bold text-gray-700">Catégorie</label>

@@ -20,6 +20,17 @@ const router = express.Router();
 // Habillages de pass des événements donnés, indexés par identifiant d'événement. Best-effort :
 // sur une base où la section 29 n'a pas été jouée, l'acheteur voit ses billets au thème par
 // défaut plutôt qu'une erreur.
+// Type de produit des événements donnés (« event » par défaut). Best-effort : sur une base non
+// migrée, tout est traité comme un événement ordinaire.
+async function chargerTypesProduit(eventIds: string[]): Promise<Record<string, string>> {
+  if (eventIds.length === 0 || !supabase) return {};
+  const { data, error } = await supabase.from("events").select("id, product_type").in("id", eventIds);
+  if (error) return {};
+  const parEvenement: Record<string, string> = {};
+  for (const e of data || []) parEvenement[e.id] = e.product_type || "event";
+  return parEvenement;
+}
+
 async function chargerPassDesigns(eventIds: string[]): Promise<Record<string, PassDesign>> {
   if (eventIds.length === 0 || !supabase) return {};
   const { data, error } = await supabase
@@ -59,11 +70,18 @@ router.get("/api/my-tickets", requireAuth, async (req: express.Request, res: exp
       // Habillage du pass, porté par l'événement et non par le billet : un organisateur qui
       // retouche ses couleurs doit voir le changement sur les billets DÉJÀ vendus, pas
       // seulement sur les prochains. Une seule requête pour tous les événements concernés.
-      const passDesignParEvenement = await chargerPassDesigns([...new Set((data || []).map((t: any) => t.event_id))]);
+      const idsEvenements = [...new Set((data || []).map((t: any) => t.event_id))] as string[];
+      const passDesignParEvenement = await chargerPassDesigns(idsEvenements);
+      const typeParEvenement = await chargerTypesProduit(idsEvenements);
 
       const mappedTickets = (data || []).map((t: any) => {
-        const unlocked = isQrUnlocked({ date: t.event_date, time: t.event_time });
+        const productType = typeParEvenement[t.event_id] || "event";
+        // Livre numérique : pas de QR d'entrée, le billet n'est qu'un reçu (le livre se récupère
+        // par le lien envoyé par e-mail). Livre à retirer : date de mise en vente dans le passé,
+        // donc QR déjà déverrouillé.
+        const unlocked = productType === "digital" ? false : isQrUnlocked({ date: t.event_date, time: t.event_time });
         return {
+          productType,
           id: t.id,
           eventId: t.event_id,
           eventTitle: t.event_title,
@@ -76,7 +94,7 @@ router.get("/api/my-tickets", requireAuth, async (req: express.Request, res: exp
           tier: t.tier,
           pricePaid: Number(t.price_paid),
           qrCodeData: unlocked ? t.qr_code_data : null,
-          qrUnlocksAt: unlocked ? null : getQrUnlockTime({ date: t.event_date, time: t.event_time }).toISOString(),
+          qrUnlocksAt: productType === "digital" || unlocked ? null : getQrUnlockTime({ date: t.event_date, time: t.event_time }).toISOString(),
           scanned: t.scanned,
           scannedAt: t.scanned_at,
           transactionRef: t.transaction_ref,
