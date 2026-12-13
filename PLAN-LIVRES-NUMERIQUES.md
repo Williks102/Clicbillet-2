@@ -1,178 +1,190 @@
-# Plan : vente de livres numériques sur ClicBillet
+# Plan : vendre des livres sur ClicBillet (papier à retirer + numérique)
 
-Statut : **plan, rien n'est codé.** Les hypothèses à valider sont en section 1.
+Statut : plan arrêté, rien n'est codé. Les décisions ci-dessous sont **fermes** : on les change seulement si tu le demandes.
 
-## 1. Hypothèses à valider (décisions à prendre avant de coder)
+## 0. Décisions prises
 
-| # | Question | Hypothèse retenue dans ce plan |
-|---|---|---|
-| H1 | Qui vend ? | Les organisateurs approuvés (pas seulement l'admin). |
-| H2 | Commission ? | La commission habituelle de la plateforme s'applique. |
-| H3 | Formats | PDF et ePub, 25 Mo maximum par fichier. |
-| H4 | Un livre = combien de fichiers ? | Un seul fichier par produit (v1). |
-| H5 | Compte acheteur obligatoire ? | Non : achat invité possible comme pour les billets, lien de téléchargement envoyé par e-mail. |
-| H6 | Papier et numérique | Le livre papier reste un événement « retrait sur place » (aucun développement). |
+| Sujet | Décision |
+|---|---|
+| Qui vend | Les organisateurs approuvés. Chaque produit passe par la modération admin avant publication. |
+| Commission | La commission habituelle (taux par défaut ou taux propre à l'événement). Aucun nouveau calcul. |
+| Types de produit | `event` (existant), `pickup` (livre papier à retirer), `digital` (livre numérique). |
+| Formats numériques | PDF et ePub, 25 Mo maximum. Un fichier par produit. |
+| Quantité | 1 par commande pour `pickup` et `digital`. |
+| Achat sans compte | Autorisé. Le lien (numérique) ou le QR (papier) arrive par e-mail. Les comptes connectés les retrouvent dans « Mon espace ». |
+| Livraison du papier | Aucune. Retrait en un lieu, pendant une période fixée par l'organisateur. |
+| Déploiement | Derrière une variable `BOOKS_ENABLED` (désactivée par défaut), une PR par phase. |
 
-## 2. Ce que le code actuel offre déjà (à réutiliser)
+Principe technique : un produit est une ligne `events`, un achat est une ligne `tickets`. On réutilise donc paiement, stock atomique, expiration des paniers, commission, solde et retraits. Rien de cela n'est réécrit.
 
-- Paiement Paystack, vérification du montant, webhook : `server/lib/paymentConfirmation.ts` (`confirmPaymentForTickets`).
-- Réservation atomique du stock : fonctions SQL `reserve_tickets` / `release_tickets`.
-- Expiration des paiements non finalisés : `server/lib/pendingExpiry.ts`.
-- Commission et solde organisateur : `server/lib/commission.ts`, route de retrait `organizer.ts`.
-- File d'e-mails avec reprise : table `email_outbox`.
-- Limites partagées par compte/e-mail : `quotaDisponible`, `makeSharedRateLimiter`.
-- Journal d'audit : `server/lib/audit.ts`.
+## 1. Le point que tu as soulevé : le QR masqué jusqu'au jour J
 
-Ce que le code **n'a pas** : aucun usage de Supabase Storage (les bannières sont des `data:` URI en base). Il faut donc introduire le stockage de fichiers privés. C'est la partie sensible.
+Aujourd'hui le QR n'apparaît qu'à **H-4** avant l'heure de l'événement, et la fenêtre de scan s'ouvre en même temps (`server/lib/utils.ts`, `getQrUnlockTime`, `getScanWindow`). Pour un livre à retirer, c'est inadapté : l'acheteur doit pouvoir présenter son QR **tout de suite**.
 
-## 3. Choix d'architecture
+Solution **sans toucher à la logique du QR** : pour un produit `pickup`, le serveur enregistre :
+- `date` = jour de mise en vente, `time` = `00:00` ;
+- `end_date` / `end_time` = dernier jour et heure de retrait, saisis par l'organisateur.
 
-**Option A (recommandée) : un livre numérique est un `events` avec `product_type = 'digital'`, un achat est une ligne `tickets`.**
-- Avantage : paiement, stock (copies illimitées = grand nombre de places), commission, solde et retraits fonctionnent sans réécriture.
-- Coût : chaque requête qui suppose un événement physique doit exclure ou adapter les produits numériques (liste publique, date « terminé », fenêtre de scan, manifeste hors ligne, e-mails « billet »). **Cette liste d'exclusions est le principal risque de régression** et se traite par tests.
+Résultat : le QR est déjà déverrouillé à l'achat, la fenêtre de scan est ouverte depuis le début et se ferme à la fin du retrait plus la marge de tolérance, et `isEventPast` ne devient vrai qu'à la fin du retrait.
 
-**Option B : tables dédiées `digital_products` / `digital_orders`.**
-- Avantage : propre, sans pollution des écrans de billetterie.
-- Coût : il faut redupliquer paiement, stock, commission, solde, expiration. Environ trois fois plus de travail et deux fois plus de surface à tester.
+Vérification obligatoire au début de la phase 1 : lister les usages de `hasEventStarted` (« l'événement a commencé ») pour s'assurer qu'aucun n'interdit une action utile (transfert de billet, par exemple) quand l'événement est « déjà commencé ». Ce point est le seul risque de cette astuce.
 
-Le reste du plan suppose l'option A.
+Pour `digital`, il n'y a ni QR ni scan : le lien arrive à la confirmation du paiement.
 
-## 4. Modèle de données (migration SQL)
+## 2. Phase 1 : livre papier à retirer (`pickup`)
 
+Objectif : un organisateur vend des exemplaires, les acheteurs reçoivent un QR immédiatement, l'organisateur scanne pour marquer « remis ».
+
+**Base de données** (`migrations/produits-livres.sql` + section dans `supabase_setup.sql`)
+- `ALTER TABLE events ADD COLUMN product_type TEXT NOT NULL DEFAULT 'event' CHECK (product_type IN ('event','pickup','digital'))`.
+- Index sur `product_type` pour les listes.
+
+**Serveur**
+- `server/lib/validators.ts` (`validateEvent`) : si `productType = 'pickup'` → date et heure facultatives (le serveur pose aujourd'hui / 00:00), `endDate` et `endTime` **obligatoires** et dans le futur, lieu = point de retrait obligatoire, `totalTickets` = stock.
+- `server/routes/events.ts` (POST et PUT) : accepter et normaliser `productType`, refuser tout changement de type après la première vente, refuser le produit si `BOOKS_ENABLED` est faux.
+- `server/routes/checkout.ts` : plafonner la quantité à 1 pour `pickup` (Supabase et repli local).
+- `server/lib/email.ts` : variante du texte de billet (« Présentez ce QR au point de retrait avant le … », jamais « événement » / « entrée »).
+- `server/routes/events.ts` GET : exposer `productType` dans la liste et la fiche.
+
+**Interface**
+- `OrganizerDashboard.tsx` : interrupteur « Produit à retirer (livre) », champs adaptés (point de retrait, retrait jusqu'au).
+- `EventCard.tsx` / `EventPage.tsx` : badge « Livre », libellés « Acheter », « Retrait jusqu'au … » à la place de la date, bouton adapté.
+- `ClientDashboard.tsx` : le billet affiche « Retrait » au lieu d'une date d'événement.
+- `QrScannerTab.tsx` : message « Livre remis » au lieu de « Entrée validée » pour ce type.
+
+**Critères d'acceptation**
+1. Un organisateur crée un livre à 50 exemplaires, l'admin l'approuve, il apparaît avec le badge « Livre ».
+2. L'achat de 2 exemplaires dans la même commande est refusé ; l'achat d'un exemplaire marche (Paystack test).
+3. L'e-mail contient le QR visible immédiatement et le texte « retrait ».
+4. Le scan marque l'exemplaire remis ; un second scan est refusé.
+5. À 50 ventes, le 51e acheteur reçoit « complet » (stock atomique, test de 2 achats simultanés sur le dernier exemplaire).
+6. Après la fin du retrait, l'achat est refusé et le scan est fermé.
+7. Un billet d'événement classique se comporte exactement comme avant (tests de non-régression : achat, scan, transfert, manifeste hors ligne).
+
+Effort : 2 à 3 jours.
+
+## 3. Phase 2 : livre numérique (`digital`)
+
+### 3.1 Contraintes techniques à respecter
+- **Vercel limite le corps d'une requête à environ 4,5 Mo.** Un PDF de 25 Mo ne peut donc pas passer par Express. Le fichier doit être envoyé **directement vers Supabase Storage** avec une URL d'envoi signée, puis le serveur le vérifie.
+- Supabase Storage n'est utilisé nulle part aujourd'hui : c'est une nouveauté à sécuriser.
+
+### 3.2 Base de données
 ```sql
--- Type de produit : 'event' (défaut) ou 'digital'
-ALTER TABLE public.events ADD COLUMN IF NOT EXISTS product_type TEXT NOT NULL DEFAULT 'event'
-  CHECK (product_type IN ('event', 'digital'));
-
--- Fichier du livre (un par produit en v1). Jamais exposé publiquement.
 CREATE TABLE IF NOT EXISTS public.digital_assets (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  event_id TEXT NOT NULL REFERENCES public.events(id) ON DELETE CASCADE UNIQUE,
-  storage_path TEXT NOT NULL,          -- nom aléatoire dans le bucket privé
-  mime_type TEXT NOT NULL,             -- vérifié sur les octets, jamais sur le nom
+  event_id TEXT NOT NULL UNIQUE REFERENCES public.events(id) ON DELETE CASCADE,
+  storage_path TEXT NOT NULL,            -- nom aléatoire dans le bucket privé
+  mime_type TEXT NOT NULL,               -- déduit des octets, jamais du nom
   size_bytes BIGINT NOT NULL,
-  sha256 TEXT NOT NULL,                -- détecte une substitution
-  rights_confirmed_at TIMESTAMPTZ NOT NULL,   -- case « je détiens les droits »
-  rights_confirmed_by UUID NOT NULL,
+  sha256 TEXT NOT NULL,
+  rights_confirmed_at TIMESTAMPTZ NOT NULL,
+  rights_confirmed_by TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-
--- Journal des téléchargements (preuve et détection d'abus)
 CREATE TABLE IF NOT EXISTS public.digital_downloads (
   id BIGSERIAL PRIMARY KEY,
   ticket_id TEXT NOT NULL,
   ip TEXT,
-  user_agent TEXT,
   downloaded_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-ALTER TABLE public.digital_assets ENABLE ROW LEVEL SECURITY;      -- aucune policy
-ALTER TABLE public.digital_downloads ENABLE ROW LEVEL SECURITY;   -- aucune policy
+ALTER TABLE public.tickets ADD COLUMN IF NOT EXISTS download_token_hash TEXT;
+ALTER TABLE public.tickets ADD COLUMN IF NOT EXISTS download_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.digital_assets ENABLE ROW LEVEL SECURITY;     -- aucune policy
+ALTER TABLE public.digital_downloads ENABLE ROW LEVEL SECURITY;  -- aucune policy
 ```
+Bucket Supabase `livres-prives` : **privé**, aucune policy publique, accès par clé service_role uniquement.
 
-Compteur de téléchargements et jeton : colonnes `download_count INT DEFAULT 0` et `download_token_hash TEXT` sur `tickets` (ou table liée), jamais le jeton en clair.
+### 3.3 Envoi du fichier (organisateur)
+1. `POST /api/organizer/events/:id/digital-asset/init` : propriétaire + produit `digital` + limite de débit ; renvoie une URL d'envoi signée vers un chemin aléatoire (`<uuid>`), valable quelques minutes.
+2. Le navigateur envoie le fichier directement à Supabase.
+3. `POST /api/organizer/events/:id/digital-asset/finalize` (avec la case « je détiens les droits » cochée) : le serveur télécharge le fichier, puis :
+   - rejette au-delà de 25 Mo ;
+   - lit le **type réel** dans les octets (PDF = `%PDF-`, ePub = ZIP contenant `mimetype` = `application/epub+zip`), liste blanche stricte ;
+   - rejette un PDF contenant `/JavaScript`, `/JS`, `/Launch` ou `/OpenAction`, et un ePub contenant des scripts ou des exécutables ;
+   - calcule le SHA-256 ;
+   - en cas d'échec, **supprime l'objet** du bucket ;
+   - en cas de succès, enregistre la ligne `digital_assets` et journalise l'action (`audit`).
+4. Toute **modification du fichier après approbation** remet le produit en modération (`status = 'pending'`).
 
-Bucket Supabase Storage `livres-prives` : **privé**, sans aucune policy publique, accessible uniquement avec la clé service_role côté serveur.
+### 3.4 Achat et livraison
+- `server/routes/checkout.ts` : pour `digital`, pas de contrôle de date, quantité 1, e-mail obligatoire, refus du rachat d'un livre déjà payé par le même e-mail (avertissement plutôt que doublon).
+- `server/lib/paymentConfirmation.ts` (`confirmPaymentForTickets`), **après** la confirmation du paiement et la vérification du montant uniquement : génération d'un jeton de 32 octets aléatoires, enregistrement de son **hash** dans `tickets.download_token_hash`, envoi de l'e-mail avec le lien `/telecharger/<jeton>` via `email_outbox` (reprise automatique en cas d'échec).
+- Aucun QR généré pour ces billets.
 
-## 5. Étapes d'implémentation
+### 3.5 Téléchargement
+`GET /api/digital/download/:jeton` :
+1. hash du jeton → billet ; statut payé obligatoire ; sinon 404 générique ;
+2. lien valable 7 jours ; 5 téléchargements maximum (compteur incrémenté par `UPDATE … WHERE download_count < 5 RETURNING`, donc sans course) ;
+3. limite de débit par IP et par jeton ;
+4. URL signée Supabase de **60 secondes** vers le fichier, redirection ; le jeton n'ouvre jamais le fichier directement ;
+5. ligne dans `digital_downloads` ;
+6. en-têtes `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`.
+Un acheteur qui a épuisé ses essais ou perdu l'e-mail demande un **nouveau lien** (`POST /api/digital/resend`, limité par e-mail, une fois par heure).
 
-### Étape 1 : stockage privé et envoi du fichier (organisateur)
-- Route `POST /api/organizer/events/:id/digital-asset` (rôle organisateur propriétaire).
-- Contrôles, dans cet ordre :
-  1. authentification, propriété de l'événement, produit de type `digital` ;
-  2. limite de taille (25 Mo) **avant** de lire le corps ; limite de débit par compte ;
-  3. type réel lu dans les premiers octets (PDF `%PDF-`, ePub = ZIP avec `mimetype`), liste blanche `application/pdf` et `application/epub+zip` ;
-  4. rejet des PDF contenant du JavaScript actif (`/JS`, `/JavaScript`, `/Launch`, `/OpenAction`), et des ePub contenant des scripts ou des fichiers exécutables ;
-  5. nom de fichier remplacé par un UUID, aucune extension fournie par l'utilisateur ;
-  6. calcul du SHA-256, case de confirmation des droits d'auteur obligatoire (horodatée et rattachée à l'utilisateur).
-- Stockage dans le bucket privé via `supabaseAdmin.storage`.
-- Remplacement du fichier : ancien objet supprimé, nouveau SHA-256 enregistré, action auditée.
+### 3.6 Interface
+- Organisateur : formulaire « Livre numérique » (envoi direct, barre de progression, case des droits, statut de modération).
+- Acheteur : fiche produit sans date ni lieu ; page « Mes livres » (acheteurs connectés) avec relance du lien.
+- Admin : consultation du fichier d'un produit en attente via URL signée, avant approbation ; bouton de retrait d'un produit signalé.
 
-### Étape 2 : création du produit et du tarif
-- `validateCreateEvent` : si `product_type = 'digital'`, date, heure et lieu deviennent facultatifs, la date de fin de vente optionnelle ; le nombre de copies est un grand nombre (ou illimité, à décider).
-- L'événement numérique n'est **pas publié** tant qu'aucun fichier n'est rattaché et que les droits ne sont pas confirmés.
-- Modération admin conservée : un nouveau produit numérique passe par la file d'approbation existante. **Modifier le fichier après approbation repasse en modération** (sinon un organisateur peut remplacer un livre approuvé par un autre contenu).
-
-### Étape 3 : achat
-- Réutilise le tunnel de paiement existant. Adaptations :
-  - ignorer le contrôle « événement terminé » et les fenêtres de scan pour `digital` ;
-  - achat invité : e-mail obligatoire et confirmé par la livraison du lien ;
-  - **quantité limitée à 1 par commande** (un livre numérique n'a pas de raison d'être acheté en plusieurs exemplaires), et un acheteur ne peut pas racheter un livre qu'il possède déjà sans avertissement.
-- Anti-fraude : les limites par e-mail/téléphone du checkout s'appliquent déjà.
-
-### Étape 4 : livraison après paiement
-- Dans `confirmPaymentForTickets`, après confirmation du paiement (jamais avant), pour chaque ligne `digital` :
-  - générer un jeton aléatoire de 32 octets, stocker **son hash** ;
-  - envoyer un e-mail (via `email_outbox`, donc avec reprise) contenant le lien `/telecharger/<jeton>`.
-- Le lien n'est jamais montré avant paiement confirmé, et pas dans la réponse du checkout.
-
-### Étape 5 : téléchargement
-- Route `GET /api/digital/download/:jeton` :
-  1. hash du jeton, recherche du billet, statut payé obligatoire ;
-  2. durée de validité (par exemple 7 jours à partir de l'achat) ;
-  3. plafond de téléchargements (par exemple 5) ; au-delà, refus avec message et possibilité de demander un nouveau lien (limite de débit par e-mail) ;
-  4. limite de débit par IP et par jeton ;
-  5. création d'une **URL signée Supabase de 60 secondes** puis redirection ; le jeton lui-même n'ouvre jamais le fichier directement ;
-  6. ligne dans `digital_downloads`, incrément du compteur de façon atomique.
-- En-têtes : `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`.
-- Filigrane (v2, optionnel) : inscrire le nom et l'e-mail de l'acheteur dans le PDF pour dissuader le partage.
-
-### Étape 6 : interface
-- Organisateur : formulaire « Produit numérique » avec envoi du fichier, case des droits, aperçu du statut de modération.
-- Acheteur : page produit sans date ni lieu, libellés adaptés (« Acheter », pas « Réserver une place »), e-mail et écran de confirmation spécifiques, section « Mes livres » dans l'espace client avec relance du lien.
-- Admin : revue du fichier avant approbation (téléchargement via URL signée), bouton de retrait d'un produit signalé.
-
-### Étape 7 : exclusions à traiter (régressions à tester)
+### 3.7 Exclusions à traiter (zones de régression)
 
 | Zone | Adaptation |
 |---|---|
-| Liste publique des événements | Section ou filtre « Livres » à part, ou masqués de l'accueil. |
-| `isEventPast` / « événement terminé » | Jamais vrai pour `digital`. |
-| Scan, manifeste hors ligne, `scan/sync` | Exclure les billets `digital`. |
-| Rappels et e-mails « billet » | E-mail dédié, aucun QR d'entrée. |
+| Liste d'accueil des événements | Section « Livres » séparée, ou filtre. |
+| `isEventPast` et « terminé » | Jamais vrai pour `digital`. |
+| Scan, `/api/scan/manifest`, `/api/scan/sync` | Exclure les billets `digital`. |
+| E-mails de billet, PDF de pass | Variante « livre numérique », aucun QR. |
+| Statistiques / export organisateur | Inclus, libellé « téléchargements ». |
 | Expiration des paniers | Inchangée (réutilisée). |
-| Statistiques et export organisateur | Inclure, avec libellé « téléchargements ». |
-| Pass / PDF de billet | Ne pas générer de pass pour `digital`. |
 
-## 6. Sécurité : points que le pentest regardera
+### 3.8 Critères d'acceptation
+1. Un PDF de 20 Mo est envoyé directement, validé, et visible côté admin.
+2. Un fichier `.exe` renommé en `.pdf`, un PDF avec JavaScript actif et un fichier de 30 Mo sont refusés, et l'objet est supprimé du bucket.
+3. L'acheteur reçoit le lien **uniquement après** paiement confirmé ; un paiement échoué ou expiré ne génère aucun lien.
+4. Le 6e téléchargement, un lien de 8 jours, un jeton d'un autre livre et un jeton inventé sont refusés.
+5. 10 requêtes simultanées sur un lien à 4 téléchargements n'en autorisent qu'un.
+6. L'URL signée expire en 60 secondes et ne fonctionne qu'une fois le jeton validé.
+7. Remplacer le fichier d'un produit approuvé le renvoie en modération.
+8. Tous les tests de non-régression de la phase 1.
 
-1. **Envoi de fichiers** : type réel, taille, scripts actifs, nom aléatoire, pas de stockage sur le disque du serveur.
-2. **Accès direct au fichier** : bucket privé, aucune URL publique, signatures courtes.
-3. **Jeton de téléchargement** : aléatoire, stocké haché, durée limitée, plafond d'usage.
-4. **IDOR** : un acheteur ne peut jamais obtenir le fichier d'un autre produit en changeant un identifiant.
-5. **Contournement du paiement** : le lien n'est émis qu'après confirmation serveur du paiement et vérification du montant.
-6. **Course** : plafond de téléchargements incrémenté en conditionnel (comme pour le scan).
-7. **Substitution de fichier après approbation** : repasse en modération.
-8. **Journal d'audit** de tout envoi, remplacement, retrait et refus.
+Effort : 5 à 7 jours.
 
-## 7. Juridique et opérationnel
+## 4. Phase 3 : durcissement et mise en production
 
-- Engagement de droits d'auteur à l'envoi (horodaté), procédure de signalement et de retrait, mention dans les CGV.
-- Politique de remboursement : un fichier livré n'est en principe pas remboursable ; à écrire dans les CGV avant lancement.
-- TVA et fiscalité des biens numériques : à valider avec un comptable.
-- Mention claire que la plateforme n'est pas éditeur du contenu.
+- Revue de sécurité ciblée (envoi, jeton, IDOR, course) et test manuel des 8 critères ci-dessus.
+- Journal d'audit des envois, remplacements et retraits de produit.
+- Rédaction des CGV : engagement de droits d'auteur, remboursement (fichier livré non remboursable sauf défaut), responsabilité de l'éditeur, procédure de signalement.
+- TVA des biens numériques : validation par un comptable.
+- Activation progressive : `BOOKS_ENABLED=true` d'abord sur un organisateur pilote.
+- Surveillance : volume de téléchargements par produit, alertes sur les rafales.
 
-## 8. Tests à prévoir
+Effort : 1 à 2 jours.
 
-- Unitaires : détection du type réel, rejet des PDF avec scripts, jetons, plafonds.
-- Intégration (Supabase de test) : paiement → livraison → téléchargement → plafond atteint → lien expiré.
-- Sécurité : tentatives d'accès sans jeton, avec jeton d'un autre produit, avec jeton expiré, en rafale, avec fichier déguisé.
-- Régression : parcours d'achat d'un billet classique, scan, manifeste hors ligne, expiration, solde et retrait.
+## 5. Calendrier et ordre des PR
 
-## 9. Découpage et estimation indicative
-
-| Lot | Contenu | Ordre de grandeur |
+| PR | Contenu | Effort |
 |---|---|---|
-| 1 | Migration, bucket privé, envoi et validation du fichier | 1 à 2 jours |
-| 2 | Produit numérique, modération, achat sans date/lieu | 1 à 2 jours |
-| 3 | Livraison par e-mail et téléchargement signé, plafonds, journal | 1 à 2 jours |
-| 4 | Interface organisateur, acheteur, admin, libellés | 2 jours |
-| 5 | Exclusions, tests, revue de sécurité | 2 jours |
+| 1 | Migration `product_type`, phase 1 complète | 2 à 3 jours |
+| 2 | Bucket privé, envoi direct, validation, modération | 2 jours |
+| 3 | Achat `digital`, livraison, téléchargement signé, journal | 2 à 3 jours |
+| 4 | Interface acheteur et admin, exclusions, tests | 1 à 2 jours |
+| 5 | CGV, audit, activation pilote | 1 à 2 jours |
 
-Total indicatif : environ une à deux semaines de travail et de tests. À réviser après le lot 1.
+Total : environ 9 à 13 jours de travail et de tests. La phase 1 est livrable seule et apporte déjà le livre papier.
 
-## 10. Prérequis côté toi
+## 6. Ce que je ne peux pas faire seul
 
-- Valider les hypothèses de la section 1.
-- Créer le bucket privé dans Supabase (ou me laisser fournir le SQL).
-- Faire valider les CGV et la politique de remboursement.
-- Prévoir un environnement de test Supabase pour les essais de paiement et de téléchargement.
+- Créer le bucket privé et exécuter les migrations dans ton Supabase.
+- Valider les CGV et la TVA (juriste, comptable).
+- Tester le paiement réel Paystack : je teste en mode test, toi en production.
+
+## 7. Risques connus
+
+| Risque | Parade |
+|---|---|
+| Régression sur la billetterie existante | Variable `BOOKS_ENABLED`, tests de non-régression à chaque PR, une PR par phase. |
+| Fichier malveillant envoyé par un organisateur | Validation des octets, rejet des scripts, modération manuelle, bucket privé. |
+| Partage du livre numérique | Plafond de téléchargements, journal ; le filigrane nominatif est une v2 (non prévue). |
+| Contenu illégal ou piraté | Case des droits horodatée, modération, retrait rapide. |
+| Limite de 4,5 Mo de Vercel | Envoi direct vers Supabase (conçu dès le départ). |
