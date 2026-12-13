@@ -291,11 +291,14 @@ router.get("/api/scan/manifest", requireAuth, requireRole("organizer", "admin"),
 
   const { data: evt } = await supabase
     .from("events")
-    .select("id, title, organizer_id, date, time, end_date, end_time")
+    .select("*")
     .eq("id", eventId)
     .maybeSingle();
 
   if (!evt) return res.status(404).json({ error: "Événement introuvable." });
+  if (evt.product_type === "digital") {
+    return res.status(400).json({ error: "Un livre numérique ne se contrôle pas à l'entrée : il n'y a pas de QR code." });
+  }
   if (authUser.role !== "admin" && evt.organizer_id !== authUser.id) {
     return res.status(403).json({ error: "Cet événement ne vous appartient pas." });
   }

@@ -1,8 +1,9 @@
-import { isSupabaseEnabled, supabase } from "./config.js";
+import { isSupabaseEnabled, supabase, BOOKS_ENABLED } from "./config.js";
 import { getDB, saveDB } from "./db.js";
 import { runInBackground } from "./utils.js";
 import { sendTicketEmail, sendPaymentFailedEmail, sendOrganizerSaleEmail } from "./email.js";
 import { releaseWaitingRoomSlot } from "./waitingRoom.js";
+import { livrerCommandeNumerique } from "./digitalDelivery.js";
 
 // Callback / Webhook endpoint pour recevoir les notifications de Paystack
 export function normalizeReferenceIdentifier(value: any): string | null {
@@ -110,6 +111,7 @@ export function ticketEmailShape(resolved: ResolvedTicket): any {
   const t = resolved.raw;
   if (resolved.source === "local") return { orderId: t.orderId || t.id, ...t };
   return {
+    id: t.id,
     orderId: t.order_id || t.id,
     buyerEmail: t.buyer_email,
     buyerName: t.buyer_name,
@@ -201,15 +203,33 @@ export async function confirmPaymentForTickets(resolvedTickets: ResolvedTicket[]
   // qu'un email par billet (cf. /api/checkout : une commande = N lignes "tickets" désormais).
   for (const group of groupTicketsByOrder(newlyConfirmed)) {
     const first = group[0];
-    runInBackground(sendTicketEmail({
-      buyerEmail: first.buyerEmail,
-      buyerName: first.buyerName,
-      eventTitle: first.eventTitle,
-      eventDate: first.eventDate,
-      eventTime: first.eventTime,
-      eventVenue: first.eventVenue,
-      tickets: group.map((t) => ({ tier: t.tier, qrCodeData: t.qrCodeData }))
-    }));
+
+    // Type de produit de l'événement : un livre numérique reçoit un LIEN de téléchargement (pas
+    // de QR d'entrée), un livre à retirer un QR avec le texte « retrait ». Sans la colonne
+    // product_type (base non migrée) on retombe sur le comportement d'un événement ordinaire.
+    let typeProduit = "event";
+    let finRetrait: string | null = null;
+    if (BOOKS_ENABLED && isSupabaseEnabled && supabase) {
+      const { data: evt } = await supabase.from("events").select("product_type, end_date").eq("id", first.eventId).maybeSingle();
+      typeProduit = evt?.product_type || "event";
+      finRetrait = evt?.end_date ?? null;
+    }
+
+    if (typeProduit === "digital") {
+      runInBackground(livrerCommandeNumerique(group));
+    } else {
+      runInBackground(sendTicketEmail({
+        buyerEmail: first.buyerEmail,
+        buyerName: first.buyerName,
+        eventTitle: first.eventTitle,
+        eventDate: first.eventDate,
+        eventTime: first.eventTime,
+        eventVenue: first.eventVenue,
+        tickets: group.map((t) => ({ tier: t.tier, qrCodeData: t.qrCodeData })),
+        productType: typeProduit,
+        pickupUntil: finRetrait
+      }));
+    }
 
     // L'organisateur n'est prévenu d'une vente qu'ICI, une fois le paiement confirmé — et non à la
     // création de la commande : sinon n'importe qui, sans payer, pouvait inonder sa boîte de

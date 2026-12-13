@@ -29,6 +29,7 @@ import vendorsRouter from "./server/routes/vendors.js";
 import vendorRequestsRouter from "./server/routes/vendorRequests.js";
 import vendorRouter from "./server/routes/vendor.js";
 import adminRouter from "./server/routes/admin.js";
+import digitalRouter from "./server/routes/digital.js";
 
 const app = express();
 
@@ -145,6 +146,7 @@ app.use(vendorsRouter);
 app.use(vendorRequestsRouter);
 app.use(vendorRouter);
 app.use(adminRouter);
+app.use(digitalRouter);
 
 // Doit être enregistré après tous les routers ci-dessus (et avant le middleware statique/SPA
 // qui suit) : capture toute exception non interceptée levée dans une route pour la remonter

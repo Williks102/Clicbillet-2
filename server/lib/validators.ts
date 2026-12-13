@@ -3,6 +3,7 @@ import express from "express";
 import { resoudreCategorie } from "./categories.js";
 import { normaliserTypesDeBillets } from "./ticketTypes.js";
 import { normaliserPassDesign } from "./passDesign.js";
+import { BOOKS_ENABLED } from "./config.js";
 
 const MIN_PASSWORD_LENGTH = 10;
 
@@ -149,8 +150,52 @@ export function validerBanniere(banner: string): string | null {
 
 // Middleware de validation pour la création / modification d'événements
 export const validateEvent = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
-  const { title, description, date, time, price, venue, category, banner, totalTickets, organizerId } = req.body;
+  const { title, description, price, category, banner, organizerId } = req.body;
+  let { date, time, venue, totalTickets } = req.body;
   let { endDate, endTime } = req.body;
+
+  // Type de produit : « event » (billetterie classique, défaut), « pickup » (livre papier à
+  // retirer) ou « digital » (livre numérique). Les deux derniers sont derrière BOOKS_ENABLED.
+  const typeProduit = typeof req.body.productType === "string" && req.body.productType ? req.body.productType : "event";
+  if (!["event", "pickup", "digital"].includes(typeProduit)) {
+    return res.status(400).json({ error: "Type de produit inconnu." });
+  }
+  req.body.productType = typeProduit;
+  if (typeProduit !== "event") {
+    if (!BOOKS_ENABLED) {
+      return res.status(403).json({ error: "La vente de livres n'est pas encore disponible." });
+    }
+    // Ces produits n'ont pas de « jour J » : la mise en vente est l'instant présent. Le QR d'un
+    // livre à retirer est ainsi déverrouillé dès l'achat (il ne l'est qu'à H-4 pour un événement).
+    // Le serveur impose ces valeurs : un client ne peut pas les choisir.
+    date = new Date().toISOString().slice(0, 10);
+    time = "00:00";
+    req.body.date = date;
+    req.body.time = time;
+    if (typeProduit === "pickup") {
+      if (!venue) {
+        return res.status(400).json({ error: "Indiquez le point de retrait du livre." });
+      }
+      if (!endDate) {
+        return res.status(400).json({ error: "Indiquez la date limite de retrait du livre." });
+      }
+      endTime = endTime || "23:59";
+    } else {
+      // Livre numérique : ni lieu ni fin. Les billets gratuits ne sont pas pris en charge (la
+      // livraison du lien suit la confirmation d'un paiement).
+      venue = venue || "Numérique";
+      req.body.venue = venue;
+      endDate = "";
+      endTime = "";
+      if (!(Number(price) > 0)) {
+        return res.status(400).json({ error: "Un livre numérique doit avoir un prix supérieur à zéro." });
+      }
+      if (totalTickets === undefined || totalTickets === null || totalTickets === "") {
+        totalTickets = 100000;
+        req.body.totalTickets = totalTickets;
+      }
+    }
+  }
 
   if (!title || !date || !time || !venue || !category || !organizerId) {
     return res.status(400).json({ error: "Veuillez remplir tous les champs obligatoires correctement." });
@@ -230,9 +275,13 @@ export const validateEvent = async (req: express.Request, res: express.Response,
       return res.status(400).json({ error: "La fin de l'événement doit être postérieure à son début." });
     }
     // Garde-fou : au-delà d'un mois, c'est presque toujours une faute de saisie (année erronée),
-    // et la fenêtre de scan resterait ouverte des semaines durant.
-    if (end.getTime() - start.getTime() > 31 * 24 * 60 * 60 * 1000) {
-      return res.status(400).json({ error: "La durée de l'événement ne peut pas dépasser 31 jours." });
+    // et la fenêtre de scan resterait ouverte des semaines durant. Un livre à retirer se vend
+    // en amont de la période de retrait : on tolère jusqu'à 180 jours.
+    const dureeMaxJours = typeProduit === "pickup" ? 180 : 31;
+    if (end.getTime() - start.getTime() > dureeMaxJours * 24 * 60 * 60 * 1000) {
+      return res.status(400).json({ error: typeProduit === "pickup"
+        ? "La période de retrait ne peut pas dépasser 180 jours."
+        : "La durée de l'événement ne peut pas dépasser 31 jours." });
     }
   }
 

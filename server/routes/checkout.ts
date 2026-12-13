@@ -17,6 +17,7 @@ import { validateCheckout } from "../lib/validators.js";
 import { refusFenetreDeVente, refusTarifInconnu, cleDuTarif } from "../lib/ticketTypes.js";
 import { runInBackground, isEventPast, generateTicketQrCode } from "../lib/utils.js";
 import { sendOrganizerSaleEmail, sendTicketEmail } from "../lib/email.js";
+import { BOOKS_ENABLED } from "../lib/config.js";
 import { checkoutRateLimiter, quotaDisponible } from "../lib/rateLimiters.js";
 import { expirerBilletsEnAttente } from "../lib/pendingExpiry.js";
 import { evaluateWaitingRoomGate, advanceAndGetWaitingRoomStatus } from "../lib/waitingRoom.js";
@@ -142,8 +143,44 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
         return res.status(404).json({ error: "Événement introuvable." });
       }
 
-      if (isEventPast({ date: event.date, time: event.time, endDate: event.end_date, endTime: event.end_time })) {
-        return res.status(400).json({ error: "Cet événement est terminé, l'achat de billets n'est plus possible." });
+      // Livres : un seul exemplaire par commande ; le numérique n'a pas de date de fin (il
+      // reste en vente tant qu'il est approuvé) ; et on ne rachète pas un livre déjà payé.
+      const typeProduit: string = event.product_type || "event";
+      if (typeProduit !== "event") {
+        if (!BOOKS_ENABLED) {
+          return res.status(404).json({ error: "Événement introuvable." });
+        }
+        if (totalQuantity !== 1) {
+          return res.status(400).json({ error: "Un seul exemplaire de ce livre peut être acheté par commande." });
+        }
+        if (typeProduit === "digital") {
+          // Jamais gratuit : le lien de téléchargement n'est délivré qu'à la confirmation d'un
+          // paiement, une commande à zéro franc contournerait cette étape.
+          const grille = event.ticket_types || [];
+          const gratuit = items.some((it) => {
+            const t = grille.find((x: any) => typeof x.name === "string" && cleDuTarif(x.name) === it.tier);
+            return !((t ? Number(t.price) : Number(event.price)) > 0);
+          });
+          if (gratuit) {
+            return res.status(400).json({ error: "Tarif invalide pour ce livre." });
+          }
+          const { data: dejaAchete } = await supabase
+            .from("tickets")
+            .select("id")
+            .eq("event_id", eventId)
+            .ilike("buyer_email", buyerEmail)
+            .like("transaction_ref", "PAID-%")
+            .limit(1);
+          if (dejaAchete && dejaAchete.length > 0) {
+            return res.status(409).json({ error: "Vous possédez déjà ce livre. Utilisez le lien reçu par e-mail, ou demandez un nouveau lien." });
+          }
+        }
+      }
+
+      if (typeProduit !== "digital" && isEventPast({ date: event.date, time: event.time, endDate: event.end_date, endTime: event.end_time })) {
+        return res.status(400).json({ error: typeProduit === "pickup"
+          ? "La période de retrait de ce livre est terminée."
+          : "Cet événement est terminé, l'achat de billets n'est plus possible." });
       }
 
       // Fenêtre de vente propre au tarif (early bird, pass tardif…). Vérifiée avant la
@@ -411,7 +448,9 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
           eventDate: event.date,
           eventTime: event.time,
           eventVenue: event.venue,
-          tickets: mappedTickets.map((t: any) => ({ tier: t.tier, qrCodeData: t.qrCodeData }))
+          tickets: mappedTickets.map((t: any) => ({ tier: t.tier, qrCodeData: t.qrCodeData })),
+          productType: event.product_type || "event",
+          pickupUntil: event.end_date ?? null
         }));
       }
 
@@ -441,7 +480,17 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
     return res.status(404).json({ error: "Événement introuvable." });
   }
 
-  if (isEventPast({ date: event.date, time: event.time, endDate: event.endDate, endTime: event.endTime })) {
+  const typeProduitLocal: string = event.productType || "event";
+  if (typeProduitLocal !== "event") {
+    if (!BOOKS_ENABLED) {
+      return res.status(404).json({ error: "Événement introuvable." });
+    }
+    if (totalQuantity !== 1) {
+      return res.status(400).json({ error: "Un seul exemplaire de ce livre peut être acheté par commande." });
+    }
+  }
+
+  if (typeProduitLocal !== "digital" && isEventPast({ date: event.date, time: event.time, endDate: event.endDate, endTime: event.endTime })) {
     return res.status(400).json({ error: "Cet événement est terminé, l'achat de billets n'est plus possible." });
   }
 

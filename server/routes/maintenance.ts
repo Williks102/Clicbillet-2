@@ -11,9 +11,16 @@ import { runInBackground } from "../lib/utils.js";
 import { sendReservationExpiredEmail, RESEND_API_BASE } from "../lib/email.js";
 import { groupTicketsByOrder } from "../lib/paymentConfirmation.js";
 import { expirerBilletsEnAttente } from "../lib/pendingExpiry.js";
-import { CRON_SECRET, IS_NON_DEV_DEPLOYMENT, PENDING_TICKET_EXPIRY_MINUTES, ABANDONED_TICKET_RETENTION_DAYS, RESEND_API_KEY, RESEND_FROM_EMAIL } from "../lib/config.js";
+import { APP_MIN_VERSION, BOOKS_ENABLED, CRON_SECRET, IS_NON_DEV_DEPLOYMENT, PENDING_TICKET_EXPIRY_MINUTES, ABANDONED_TICKET_RETENTION_DAYS, RESEND_API_KEY, RESEND_FROM_EMAIL } from "../lib/config.js";
 
 const router = express.Router();
+
+// Configuration publique lue par l'app mobile au démarrage : version minimale acceptée. Aucune
+// donnée sensible, aucune authentification (l'app la lit avant la connexion).
+router.get("/api/app-config", (_req: express.Request, res: express.Response) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ minVersion: APP_MIN_VERSION, booksEnabled: BOOKS_ENABLED });
+});
 
 // Garde partagée des routes /api/cron/*. Renvoie true si la requête peut passer.
 //

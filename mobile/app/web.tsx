@@ -19,7 +19,10 @@ function isAllowed(url: string): boolean {
 
 export default function Web() {
   const { path, title } = useLocalSearchParams<{ path?: string; title?: string }>();
-  const safePath = typeof path === "string" && path.startsWith("/") ? path : "/";
+  // Le chemin vient d'un lien profond (clicbillet://web?path=…) donc de l'extérieur : on n'accepte
+  // qu'un chemin simple du site (lettres, chiffres, « - », « _ », « / »), sans « // », « .. » ni
+  // paramètres. Tout le reste retombe sur l'accueil.
+  const safePath = typeof path === "string" && /^\/[A-Za-z0-9_\-\/]*$/.test(path) && !path.includes("//") ? path : "/";
 
   return (
     <View style={{ flex: 1 }}>

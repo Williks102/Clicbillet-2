@@ -684,7 +684,31 @@ export default function ClientDashboard({ user }: ClientDashboardProps) {
                       <span className="text-[10px] text-gray-500 mt-1 leading-tight">Le QR Code sera généré dès validation.</span>
                     </div>
                   )}
-                  {selectedTicket.paymentStatus !== "pending" && !selectedTicket.qrCodeData ? (
+                  {selectedTicket.productType === "digital" && selectedTicket.paymentStatus !== "pending" ? (
+                    <div className="flex flex-col items-center justify-center p-3 text-center" id="digital-view">
+                      <span className="text-xs font-extrabold text-gray-700">Livre numérique</span>
+                      <span className="text-[10px] text-gray-500 mt-1 leading-tight">Le lien de téléchargement a été envoyé par e-mail.</span>
+                      <button
+                        type="button"
+                        id="digital-resend"
+                        className="mt-2 rounded-lg bg-orange-500 px-2 py-1 text-[10px] font-bold text-white"
+                        onClick={async () => {
+                          try {
+                            const r = await authFetch("/api/digital/resend", {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({ email: selectedTicket.buyerEmail }),
+                            });
+                            alert(r.ok ? "Si votre achat est valide, un nouveau lien vient d'être envoyé par e-mail." : "Impossible d'envoyer le lien pour le moment.");
+                          } catch {
+                            alert("Impossible d'envoyer le lien pour le moment.");
+                          }
+                        }}
+                      >
+                        Recevoir un nouveau lien
+                      </button>
+                    </div>
+                  ) : selectedTicket.paymentStatus !== "pending" && !selectedTicket.qrCodeData ? (
                     <div className="flex flex-col items-center justify-center p-3 text-center" id="qr-locked-view">
                       <Lock className="h-10 w-10 text-gray-400" />
                       <span className="text-xs font-extrabold text-gray-600 mt-2">QR Code verrouillé</span>

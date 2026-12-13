@@ -18,6 +18,8 @@ const DEFAULT_DURATION_HOURS = EVENT_DEFAULT_DURATION_HOURS;
 export interface EventSchedule {
   date: string;
   time: string;
+  // Un livre numérique n'a pas de « fin » : il reste en vente tant qu'il est publié.
+  productType?: string;
   endDate?: string | null;
   endTime?: string | null;
 }
@@ -43,6 +45,7 @@ export function hasEventStarted(evt: EventSchedule): boolean {
 }
 
 export function isEventPast(evt: EventSchedule): boolean {
+  if (evt.productType === "digital") return false;
   const end = getEventEnd(evt);
   if (isNaN(end.getTime())) return false;
   return end.getTime() < Date.now();

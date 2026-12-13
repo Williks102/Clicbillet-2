@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowLeft, Calendar, MapPin, Tag, Users, Share2, Check, Minus, Plus, Hourglass, Ticket as TicketIcon } from "lucide-react";
+import { ArrowLeft, BookOpen, Calendar, MapPin, Tag, Users, Share2, Check, Minus, Plus, Hourglass, Ticket as TicketIcon } from "lucide-react";
 import { Event } from "../types";
 import { isEventPast } from "../lib/eventStatus";
 import { EventPageSkeleton } from "./Skeleton";
@@ -49,11 +49,14 @@ export default function EventPage({ event, loading, onBack, onBuyTicket, onViewO
   const [shared, setShared] = useState(false);
   const [quantities, setQuantities] = useState<Record<string, number>>({});
 
+  // Livres : un seul exemplaire par commande (le serveur l'impose aussi).
+  const estLivre = !!event && (event.productType === "pickup" || event.productType === "digital");
+
   function adjustQuantity(tierName: string, delta: number, available: number) {
     setQuantities((prev) => {
       const current = prev[tierName] || 0;
       const orderTotal = Object.values(prev).reduce((sum, q) => sum + q, 0);
-      if (delta > 0 && (current >= MAX_PER_TIER || orderTotal >= MAX_TOTAL_PER_ORDER || current >= available)) {
+      if (delta > 0 && (current >= MAX_PER_TIER || orderTotal >= (estLivre ? 1 : MAX_TOTAL_PER_ORDER) || current >= available)) {
         return prev;
       }
       return { ...prev, [tierName]: Math.max(0, current + delta) };
@@ -198,22 +201,51 @@ export default function EventPage({ event, loading, onBack, onBuyTicket, onViewO
           </div>
 
           <div className="mt-5 grid gap-3 sm:grid-cols-2">
-            <div className="flex items-start gap-2.5 rounded-2xl bg-gray-50 p-3.5">
-              <Calendar className="mt-0.5 h-4 w-4 shrink-0 text-orange-600" />
-              <div>
-                <p className="text-[10px] font-black uppercase tracking-wider text-gray-400">Date</p>
-                <p className="text-xs font-bold text-gray-900 first-letter:uppercase">
-                  {formatSchedule(event)}
-                </p>
+            {event.productType === "digital" ? (
+              <div className="flex items-start gap-2.5 rounded-2xl bg-gray-50 p-3.5 sm:col-span-2">
+                <BookOpen className="mt-0.5 h-4 w-4 shrink-0 text-orange-600" />
+                <div>
+                  <p className="text-[10px] font-black uppercase tracking-wider text-gray-400">Livre numérique</p>
+                  <p className="text-xs font-bold text-gray-900">Lien de téléchargement envoyé par e-mail dès le paiement confirmé.</p>
+                </div>
               </div>
-            </div>
-            <div className="flex items-start gap-2.5 rounded-2xl bg-gray-50 p-3.5">
-              <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-orange-600" />
-              <div>
-                <p className="text-[10px] font-black uppercase tracking-wider text-gray-400">Lieu</p>
-                <p className="text-xs font-bold text-gray-900">{event.venue}</p>
-              </div>
-            </div>
+            ) : event.productType === "pickup" ? (
+              <>
+                <div className="flex items-start gap-2.5 rounded-2xl bg-gray-50 p-3.5">
+                  <BookOpen className="mt-0.5 h-4 w-4 shrink-0 text-orange-600" />
+                  <div>
+                    <p className="text-[10px] font-black uppercase tracking-wider text-gray-400">Retrait jusqu'au</p>
+                    <p className="text-xs font-bold text-gray-900">{event.endDate ? formatFullDate(event.endDate) : "—"}</p>
+                  </div>
+                </div>
+                <div className="flex items-start gap-2.5 rounded-2xl bg-gray-50 p-3.5">
+                  <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-orange-600" />
+                  <div>
+                    <p className="text-[10px] font-black uppercase tracking-wider text-gray-400">Point de retrait</p>
+                    <p className="text-xs font-bold text-gray-900">{event.venue}</p>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="flex items-start gap-2.5 rounded-2xl bg-gray-50 p-3.5">
+                  <Calendar className="mt-0.5 h-4 w-4 shrink-0 text-orange-600" />
+                  <div>
+                    <p className="text-[10px] font-black uppercase tracking-wider text-gray-400">Date</p>
+                    <p className="text-xs font-bold text-gray-900 first-letter:uppercase">
+                      {formatSchedule(event)}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-start gap-2.5 rounded-2xl bg-gray-50 p-3.5">
+                  <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-orange-600" />
+                  <div>
+                    <p className="text-[10px] font-black uppercase tracking-wider text-gray-400">Lieu</p>
+                    <p className="text-xs font-bold text-gray-900">{event.venue}</p>
+                  </div>
+                </div>
+              </>
+            )}
           </div>
 
           {event.description && (
@@ -225,10 +257,12 @@ export default function EventPage({ event, loading, onBack, onBuyTicket, onViewO
           <div className="mt-6 border-t border-gray-50 pt-5">
             <h2 className="flex items-center gap-1.5 text-sm font-black text-gray-900">
               <Tag className="h-4 w-4 text-orange-600" />
-              Choisissez vos billets
+              {estLivre ? "Choisissez votre formule" : "Choisissez vos billets"}
             </h2>
             <p className="mt-1 text-[10px] font-semibold text-gray-400">
-              Maximum {MAX_PER_TIER} par tarif, {MAX_TOTAL_PER_ORDER} au total par commande.
+              {estLivre
+                ? "Un seul exemplaire par commande."
+                : `Maximum ${MAX_PER_TIER} par tarif, ${MAX_TOTAL_PER_ORDER} au total par commande.`}
             </p>
 
             <div className="mt-3 space-y-2">
