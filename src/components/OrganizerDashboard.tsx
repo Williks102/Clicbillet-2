@@ -217,10 +217,16 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
   const [editingEvent, setEditingEvent] = useState<Event | null>(null);
   // Vente de livres : proposée seulement quand le serveur l'a activée (BOOKS_ENABLED).
   const [booksEnabled, setBooksEnabled] = useState(false);
+  // null = inconnu / non applicable ; false = 2FA non activée (retrait bloqué par le serveur).
+  const [mfaActive, setMfaActive] = useState<boolean | null>(null);
   const [productType, setProductType] = useState<"event" | "pickup" | "digital">("event");
   const [bookFile, setBookFile] = useState<File | null>(null);
   const [rightsConfirmed, setRightsConfirmed] = useState(false);
   useEffect(() => {
+    authFetch("/api/auth/mfa/status", { method: "GET" })
+      .then((r) => r.json())
+      .then((c) => setMfaActive(c?.available === true ? c.enabled === true : null))
+      .catch(() => {});
     fetch("/api/app-config").then((r) => r.json()).then((c) => setBooksEnabled(c?.booksEnabled === true)).catch(() => {});
   }, []);
   const [editTitle, setEditTitle] = useState("");
@@ -611,7 +617,14 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
       const body = await resp.json().catch(() => ({}));
       // Le message du serveur (mot de passe incorrect, demande déjà en cours…) est celui qui
       // aide l'organisateur : on l'affiche plutôt qu'un « Erreur de demande » générique.
-      if (!resp.ok) throw new Error(body.error || "Erreur de demande.");
+      if (!resp.ok) {
+        if (body.code === "mfa-required") {
+          setMfaActive(false);
+          if (confirm(`${body.error}\n\nOuvrir votre profil maintenant ?`)) setActiveTab("profile");
+          return;
+        }
+        throw new Error(body.error || "Erreur de demande.");
+      }
 
       setPayouts([body.payout, ...payouts]);
       setPayoutAmount("");
@@ -2277,6 +2290,15 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
           <div className="grid md:grid-cols-2 gap-6">
             <div className="bg-white rounded-2xl border border-gray-100 p-6 shadow-sm">
               <h3 className="text-sm font-black text-gray-900 border-b border-gray-100 pb-3 mb-4">Solde & Retrait</h3>
+              {mfaActive === false && (
+                <div id="payout-mfa-banner" className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+                  <p className="font-bold">Double authentification requise pour retirer vos fonds.</p>
+                  <p className="mt-1">Activez-la avec Google Authenticator (2 minutes), puis reconnectez-vous. Déjà activée ? Déconnectez-vous et reconnectez-vous avec votre code.</p>
+                  <button type="button" onClick={() => setActiveTab("profile")} className="mt-2 rounded-lg bg-amber-600 px-3 py-1.5 font-bold text-white">
+                    Activer maintenant
+                  </button>
+                </div>
+              )}
               <div className="mb-6">
                 <span className="block text-[10px] uppercase font-bold text-gray-400">Solde Net Disponible (XOF)</span>
                 <span className="text-3xl font-black text-gray-900">{stats?.totalRevenue ? Number(stats.totalRevenue).toLocaleString("fr-FR") : 0} F</span>

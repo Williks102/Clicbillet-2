@@ -1,5 +1,5 @@
 import express from "express";
-import { isSupabaseEnabled, supabase, isProduction, ADMIN_REQUIRE_MFA } from "./config.js";
+import { isSupabaseEnabled, supabase, isProduction, ADMIN_REQUIRE_MFA, ORGANIZER_REQUIRE_MFA } from "./config.js";
 import { getDB } from "./db.js";
 
 export interface AuthUser {
@@ -217,3 +217,17 @@ export function requireAdminMfa(req: express.Request, res: express.Response, nex
   });
 }
 
+
+// Retrait d'argent : un organisateur doit avoir vérifié son second facteur (session AAL2).
+// Un mot de passe volé ne suffit alors plus à détourner un solde, ce que la simple confirmation
+// du mot de passe ne garantissait pas. Les administrateurs ont leur propre garde (requireAdminMfa) :
+// ils ne sont pas visés ici. L'organisateur sans TOTP reçoit un code « mfa-required » que
+// l'interface transforme en invitation à l'activer ; l'enrôlement (/api/auth/mfa/*) reste libre.
+export function requireOrganizerMfa(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (!isSupabaseEnabled || !ORGANIZER_REQUIRE_MFA) return next();
+  if (req.user?.role === "admin" || req.user?.aal === "aal2") return next();
+  return res.status(403).json({
+    error: "Pour demander un retrait, activez d'abord la double authentification dans votre profil, puis reconnectez-vous.",
+    code: "mfa-required"
+  });
+}

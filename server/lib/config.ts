@@ -288,6 +288,11 @@ export const SUPABASE_REALTIME_ORIGINS = SUPABASE_HOST
 // dans Vercel le temps de réparer, puis à retirer. Elle n'est pas lue ailleurs.
 export const ADMIN_REQUIRE_MFA = process.env.ADMIN_REQUIRE_MFA !== "false";
 
+// Double authentification obligatoire pour un organisateur qui demande un RETRAIT (cf.
+// requireOrganizerMfa, lib/auth.ts). Active par défaut ; ORGANIZER_REQUIRE_MFA=false est une
+// issue de secours temporaire (organisateur bloqué par la perte de son appareil TOTP).
+export const ORGANIZER_REQUIRE_MFA = process.env.ORGANIZER_REQUIRE_MFA !== "false";
+
 
 // Version minimale de l'app mobile acceptée (mise à jour forcée, commandement 22 du guide).
 // Format « 1.4.0 ». Vide ou « 0.0.0 » = aucune exigence. À relever après un correctif de sécurité

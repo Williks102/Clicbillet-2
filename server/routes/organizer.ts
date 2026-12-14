@@ -2,7 +2,7 @@ import crypto from "crypto";
 import express from "express";
 import { supabase, isProduction, createEphemeralAuthClient } from "../lib/config.js";
 import { getDB, saveDB } from "../lib/db.js";
-import { requireRole } from "../lib/auth.js";
+import { requireRole, requireOrganizerMfa } from "../lib/auth.js";
 import { runInBackground } from "../lib/utils.js";
 import { sendAdminPayoutRequestEmail, sendOrganizerPayoutRequestedEmail, masquerDestination, type DestinationRetrait } from "../lib/email.js";
 import { quotaDisponible } from "../lib/rateLimiters.js";
@@ -288,7 +288,7 @@ async function getOrganizerAvailableBalance(organizerId: string): Promise<number
   return totalRevenue - alreadyRequested;
 }
 
-router.post("/api/organizer/payouts", requireRole("organizer", "admin"), async (req: express.Request, res: express.Response) => {
+router.post("/api/organizer/payouts", requireRole("organizer", "admin"), requireOrganizerMfa, async (req: express.Request, res: express.Response) => {
   const authUser = (req as any).user;
   const { amount, method, details, password } = req.body;
   const numericAmount = Number(amount);
