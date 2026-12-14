@@ -3,9 +3,9 @@
 // acheteur n'y accède que par un jeton à usage limité, converti en URL signée de 60 secondes.
 import express from "express";
 import { supabaseAdmin, isSupabaseEnabled, BOOKS_ENABLED } from "../lib/config.js";
-import { requireRole } from "../lib/auth.js";
+import { requireRole, optionalAuth } from "../lib/auth.js";
 import { makeSharedRateLimiter, quotaDisponible } from "../lib/rateLimiters.js";
-import { runInBackground } from "../lib/utils.js";
+import { runInBackground, echapperLike } from "../lib/utils.js";
 import { emettreLienLivre } from "../lib/digitalDelivery.js";
 import {
   BUCKET_LIVRES, TAILLE_MAX_OCTETS, DUREE_URL_SIGNEE_SECONDES, FORMAT_JETON,
@@ -70,6 +70,12 @@ router.post("/api/organizer/events/:id/digital-asset/finalize", requireRole("org
   if (!cheminValide(evt.id, chemin)) {
     return res.status(400).json({ error: "Chemin de fichier invalide." });
   }
+  // Le chemin du fichier actuellement en ligne n'est jamais supprimé ni « réenregistré » :
+  // un échec de finalisation ne doit pas détruire le livre que les acheteurs téléchargent.
+  const { data: enLigne } = await supabaseAdmin.from("digital_assets").select("storage_path").eq("event_id", evt.id).maybeSingle();
+  if (enLigne?.storage_path === chemin) {
+    return res.status(400).json({ error: "Ce fichier est déjà celui du produit : envoyez-en un nouveau." });
+  }
   const supprimer = async () => { await stockage().remove([chemin]).catch(() => {}); };
 
   if (rightsConfirmed !== true) {
@@ -81,14 +87,19 @@ router.post("/api/organizer/events/:id/digital-asset/finalize", requireRole("org
   const nom = chemin.split("/")[1];
   const { data: listing } = await stockage().list(evt.id, { search: nom, limit: 1 });
   const taille = Number((listing?.[0] as any)?.metadata?.size);
-  if (Number.isFinite(taille) && taille > TAILLE_MAX_OCTETS) {
+  // Taille illisible = refus : sans elle, on ne peut pas borner la mémoire consommée.
+  if (!Number.isFinite(taille) || taille <= 0 || taille > TAILLE_MAX_OCTETS) {
     await supprimer();
-    return res.status(400).json({ error: "Le fichier dépasse 25 Mo." });
+    return res.status(400).json({ error: "Fichier vide, illisible ou supérieur à 25 Mo." });
   }
 
   const { data: blob, error: dlErr } = await stockage().download(chemin);
   if (dlErr || !blob) {
     return res.status(400).json({ error: "Fichier introuvable : l'envoi a-t-il abouti ?" });
+  }
+  if (blob.size > TAILLE_MAX_OCTETS) {
+    await supprimer();
+    return res.status(400).json({ error: "Le fichier dépasse 25 Mo." });
   }
   const contenu = Buffer.from(await blob.arrayBuffer());
   const verdict = validerFichierLivre(contenu);
@@ -98,8 +109,20 @@ router.post("/api/organizer/events/:id/digital-asset/finalize", requireRole("org
     return res.status(400).json({ error: verdict.raison });
   }
 
-  // Remplacement : on retient l'ancien chemin pour le supprimer une fois le nouveau enregistré.
-  const { data: ancien } = await supabaseAdmin.from("digital_assets").select("storage_path").eq("event_id", evt.id).maybeSingle();
+  // Le contenu va changer : un produit approuvé repasse d'abord en modération, AVANT que le
+  // nouveau fichier soit en ligne, sinon des acheteurs téléchargeraient un fichier non relu.
+  let repasseEnModeration = false;
+  if (evt.status === "approved") {
+    const { error: modErr } = await supabaseAdmin.from("events").update({ status: "pending" }).eq("id", evt.id);
+    if (modErr) {
+      await supprimer();
+      console.error("[Livres] Remise en modération impossible :", modErr.message);
+      return res.status(503).json({ error: "Remplacement impossible pour le moment. Réessayez." });
+    }
+    repasseEnModeration = true;
+  }
+
+  const ancien = enLigne;
   const { error: upErr } = await supabaseAdmin.from("digital_assets").upsert({
     event_id: evt.id,
     storage_path: chemin,
@@ -116,14 +139,6 @@ router.post("/api/organizer/events/:id/digital-asset/finalize", requireRole("org
   }
   if (ancien?.storage_path && ancien.storage_path !== chemin) {
     await stockage().remove([ancien.storage_path]).catch(() => {});
-  }
-
-  // Le contenu a changé : un produit déjà approuvé repasse en modération, sinon un organisateur
-  // pourrait remplacer un livre approuvé par n'importe quel autre fichier.
-  let repasseEnModeration = false;
-  if (evt.status === "approved") {
-    await supabaseAdmin.from("events").update({ status: "pending" }).eq("id", evt.id);
-    repasseEnModeration = true;
   }
   trace("fichier enregistré", { eventId: evt.id, user: user.id, mime: verdict.mime, octets: contenu.length, remodere: repasseEnModeration });
   res.json({ ok: true, mime: verdict.mime, sizeBytes: contenu.length, backToModeration: repasseEnModeration });
@@ -212,27 +227,41 @@ router.get("/api/digital/download/:jeton", limiteTelechargement, async (req, res
 
 // --- Acheteur : nouveau lien ------------------------------------------------------------------
 // Réponse toujours identique, que l'adresse ait acheté ou non : aucune énumération possible.
-router.post("/api/digital/resend", limiteRenvoi, async (req, res) => {
+//
+// Un nouveau lien REMPLACE l'ancien (seul le hachage du dernier jeton est conservé). Pour qu'un
+// tiers connaissant l'adresse d'un acheteur ne puisse pas casser son lien :
+//  - connecté avec CETTE adresse : on renouvelle toujours (c'est le propriétaire) ;
+//  - anonyme : on ne renouvelle que si le lien actuel est inutilisable (expiré, plafond atteint
+//    ou jamais émis). Un lien encore valide n'est jamais touché, et le quota n'est consommé
+//    que lorsqu'un renvoi a réellement lieu.
+router.post("/api/digital/resend", limiteRenvoi, optionalAuth, async (req, res) => {
   const reponse = { message: "Si cette adresse a acheté un livre numérique, un nouveau lien vient de lui être envoyé." };
   if (!BOOKS_ENABLED || !isSupabaseEnabled || !supabaseAdmin) return res.json(reponse);
   const email = String(req.body?.email || "").trim().toLowerCase();
   if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(email) || email.length > 254) return res.json(reponse);
-  if (!(await quotaDisponible(`digital-resend:${email}`, 1, 60 * 60))) return res.json(reponse);
+  const proprietaire = Boolean(req.user?.email) && req.user!.email.trim().toLowerCase() === email;
 
   const { data: billets } = await supabaseAdmin
     .from("tickets")
-    .select("id, buyer_name, buyer_email, event_id, event_title")
-    .ilike("buyer_email", email)
+    .select("id, buyer_name, buyer_email, event_id, event_title, download_count, download_issued_at")
+    .ilike("buyer_email", echapperLike(email))
     .like("transaction_ref", "PAID-%")
     .limit(50);
   const ids = Array.from(new Set((billets || []).map((b: any) => b.event_id)));
-  if (ids.length > 0) {
-    const { data: numeriques } = await supabaseAdmin.from("events").select("id").in("id", ids).eq("product_type", "digital");
-    const autorises = new Set((numeriques || []).map((e: any) => e.id));
-    const aRenvoyer = (billets || []).filter((b: any) => autorises.has(b.event_id)).slice(0, 5);
-    for (const b of aRenvoyer) {
-      runInBackground(emettreLienLivre({ id: b.id, buyerEmail: b.buyer_email, buyerName: b.buyer_name, title: b.event_title }).then(() => {}));
-    }
+  if (ids.length === 0) return res.json(reponse);
+
+  const { data: numeriques } = await supabaseAdmin.from("events").select("id").in("id", ids).eq("product_type", "digital");
+  const autorises = new Set((numeriques || []).map((e: any) => e.id));
+  const aRenvoyer = (billets || [])
+    .filter((b: any) => autorises.has(b.event_id))
+    .filter((b: any) => proprietaire || !lienUtilisable({ emisLe: b.download_issued_at, telechargements: Number(b.download_count) || 0 }).ok)
+    .slice(0, 5);
+  if (aRenvoyer.length === 0) return res.json(reponse);
+
+  const cle = proprietaire ? `digital-resend-owner:${req.user!.id}` : `digital-resend:${email}`;
+  if (!(await quotaDisponible(cle, 1, 60 * 60))) return res.json(reponse);
+  for (const b of aRenvoyer) {
+    runInBackground(emettreLienLivre({ id: b.id, buyerEmail: b.buyer_email, buyerName: b.buyer_name, title: b.event_title }).then(() => {}));
   }
   res.json(reponse);
 });

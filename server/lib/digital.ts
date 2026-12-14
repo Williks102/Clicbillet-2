@@ -4,6 +4,7 @@
 // vrai type d'un fichier, le rejet des contenus actifs, la fabrication et le hachage des jetons,
 // la validité d'un lien.
 import crypto from "crypto";
+import zlib from "zlib";
 
 export const BUCKET_LIVRES = "livres-prives";
 export const TAILLE_MAX_OCTETS = 25 * 1024 * 1024;
@@ -22,21 +23,75 @@ function contient(buf: Buffer, motif: string): boolean {
 // styles et de polices. Un script ou un exécutable n'a rien à y faire.
 const EXTENSIONS_INTERDITES = [".js", ".mjs", ".exe", ".dll", ".bat", ".cmd", ".sh", ".php", ".jar", ".msi", ".vbs", ".ps1", ".apk"];
 
-// Noms des entrées d'une archive ZIP, lus dans le répertoire central.
-function nomsDEntrees(buf: Buffer): string[] {
-  const noms: string[] = [];
-  let i = 0;
-  while (true) {
-    i = buf.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]), i);
-    if (i === -1 || i + 46 > buf.length) break;
+interface EntreeZip { nom: string; methode: number; tailleCompressee: number; tailleReelle: number; enteteLocal: number; chiffree: boolean; }
+
+// Entrées d'une archive ZIP lues dans le VRAI répertoire central : on localise la fin d'archive
+// (signature 0x06054b50, cherchée depuis la fin), on en lit l'offset du répertoire, puis on le
+// parcourt entrée par entrée. Chercher la signature d'une entrée au milieu du fichier (version
+// précédente) se laissait tromper par de fausses en-têtes cachées dans des données stockées.
+// Retourne null si l'archive est incohérente : l'appelant la refuse.
+function entreesZip(buf: Buffer): EntreeZip[] | null {
+  const debutRecherche = Math.max(0, buf.length - 22 - 65535);
+  let fin = -1;
+  for (let i = buf.length - 22; i >= debutRecherche; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { fin = i; break; }
+  }
+  if (fin === -1) return null;
+  const nombre = buf.readUInt16LE(fin + 10);
+  const tailleRepertoire = buf.readUInt32LE(fin + 12);
+  const offsetRepertoire = buf.readUInt32LE(fin + 16);
+  if (offsetRepertoire + tailleRepertoire > fin || nombre > 5000) return null;
+  const entrees: EntreeZip[] = [];
+  let i = offsetRepertoire;
+  for (let n = 0; n < nombre; n++) {
+    if (i + 46 > buf.length || buf.readUInt32LE(i) !== 0x02014b50) return null;
+    const drapeaux = buf.readUInt16LE(i + 8);
     const longueurNom = buf.readUInt16LE(i + 28);
     const longueurExtra = buf.readUInt16LE(i + 30);
     const longueurCommentaire = buf.readUInt16LE(i + 32);
-    if (i + 46 + longueurNom > buf.length) break;
-    noms.push(buf.subarray(i + 46, i + 46 + longueurNom).toString("utf8"));
+    if (i + 46 + longueurNom > buf.length) return null;
+    entrees.push({
+      nom: buf.subarray(i + 46, i + 46 + longueurNom).toString("utf8"),
+      methode: buf.readUInt16LE(i + 10),
+      tailleCompressee: buf.readUInt32LE(i + 20),
+      tailleReelle: buf.readUInt32LE(i + 24),
+      enteteLocal: buf.readUInt32LE(i + 42),
+      chiffree: (drapeaux & 1) === 1
+    });
     i += 46 + longueurNom + longueurExtra + longueurCommentaire;
   }
-  return noms;
+  return entrees;
+}
+
+// Les pages d'un ePub sont du XHTML/SVG : indispensables, mais capables de porter un script.
+// On les décompresse (taille bornée) et on refuse tout ce qui exécute du code.
+const EXTENSIONS_A_SCANNER = [".xhtml", ".html", ".htm", ".svg", ".xml", ".opf", ".ncx"];
+const MOTIFS_ACTIFS = /<\s*script|javascript\s*:|<\s*(iframe|object|embed|foreignObject)\b|\son[a-z]+\s*=/i;
+const OCTETS_MAX_PAR_PAGE = 20 * 1024 * 1024;
+const OCTETS_MAX_TOTAL_SCANNES = 120 * 1024 * 1024;
+
+function contenuActif(buf: Buffer, entrees: EntreeZip[]): string | null {
+  let total = 0;
+  for (const e of entrees) {
+    const nom = e.nom.toLowerCase();
+    if (!EXTENSIONS_A_SCANNER.some((ext) => nom.endsWith(ext))) continue;
+    if (e.chiffree || (e.methode !== 0 && e.methode !== 8)) return e.nom;
+    const h = e.enteteLocal;
+    if (h + 30 > buf.length || buf.readUInt32LE(h) !== 0x04034b50) return e.nom;
+    const debut = h + 30 + buf.readUInt16LE(h + 26) + buf.readUInt16LE(h + 28);
+    if (debut + e.tailleCompressee > buf.length) return e.nom;
+    const brut = buf.subarray(debut, debut + e.tailleCompressee);
+    let texte: Buffer;
+    try {
+      texte = e.methode === 0 ? brut : zlib.inflateRawSync(brut, { maxOutputLength: OCTETS_MAX_PAR_PAGE });
+    } catch {
+      return e.nom; // illisible ou trop volumineux une fois décompressé (bombe de décompression)
+    }
+    total += texte.length;
+    if (total > OCTETS_MAX_TOTAL_SCANNES) return e.nom;
+    if (MOTIFS_ACTIFS.test(texte.toString("utf8"))) return e.nom;
+  }
+  return null;
 }
 
 // Détermine le type RÉEL d'un fichier d'après ses octets (jamais d'après son nom ni le type
@@ -74,11 +129,17 @@ export function validerFichierLivre(buf: Buffer): ResultatValidation {
     if (nom !== "mimetype" || contenu !== "application/epub+zip") {
       return { ok: false, raison: "Ce fichier n'est ni un PDF ni un ePub valide." };
     }
-    for (const entree of nomsDEntrees(buf)) {
+    const entrees = entreesZip(buf);
+    if (!entrees) return { ok: false, raison: "Cet ePub est corrompu ou son archive est incohérente." };
+    for (const { nom: entree } of entrees) {
       const minuscule = entree.toLowerCase();
       if (entree.includes("..") || entree.startsWith("/") || EXTENSIONS_INTERDITES.some((ext) => minuscule.endsWith(ext))) {
         return { ok: false, raison: "Cet ePub contient un fichier non autorisé (script, exécutable ou chemin suspect)." };
       }
+    }
+    const fautif = contenuActif(buf, entrees);
+    if (fautif) {
+      return { ok: false, raison: `Cet ePub contient du contenu actif ou illisible (« ${fautif.slice(0, 60)} ») et ne peut pas être accepté.` };
     }
     return { ok: true, mime: "application/epub+zip" };
   }

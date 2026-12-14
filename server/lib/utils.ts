@@ -101,3 +101,10 @@ export function generateTicketQrCode(ticketId: string): string {
   return `clicbillet-verify:${ticketId}:${crypto.randomBytes(9).toString("hex")}`;
 }
 
+
+// Neutralise les jokers d'un motif LIKE/ILIKE (« % », « _ » et l'antislash) : une adresse e-mail
+// fournie par l'utilisateur doit être comparée telle quelle, jamais interprétée comme un motif
+// (« %@gmail.com » correspondrait sinon à tous les comptes Gmail).
+export function echapperLike(valeur: string): string {
+  return valeur.replace(/[\\%_]/g, (c) => "\\" + c);
+}

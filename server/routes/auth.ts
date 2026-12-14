@@ -3,7 +3,7 @@ import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { isSupabaseEnabled, supabase, supabaseAdmin, createEphemeralAuthClient, APP_ORIGIN } from "../lib/config.js";
 import { getDB, saveDB } from "../lib/db.js";
-import { runInBackground } from "../lib/utils.js";
+import { runInBackground, echapperLike } from "../lib/utils.js";
 import { sendWelcomeEmail, sendAdminNewOrganizerEmail, sendPasswordResetEmail, sendPasswordChangedEmail, sendExistingAccountNoticeEmail } from "../lib/email.js";
 import { registerRateLimiter, loginRateLimiter, resetPasswordRateLimiter, mfaVerifyRateLimiter, forgotPasswordRateLimiter, resendConfirmationRateLimiter, quotaDisponible } from "../lib/rateLimiters.js";
 import { validateRegister, validateLogin, validateForgotPassword, validateResetPassword } from "../lib/validators.js";
@@ -30,7 +30,7 @@ async function claimGuestTickets(userId: string, email: string): Promise<void> {
       const { error } = await supabase
         .from("tickets")
         .update({ buyer_id: userId })
-        .ilike("buyer_email", normalizedEmail)
+        .ilike("buyer_email", echapperLike(normalizedEmail))
         .like("buyer_id", "guest-%");
       if (error) throw error;
       return;

@@ -456,6 +456,9 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
     const payload = {
       title: editTitle,
       description: editDescription,
+      // Le type est immuable côté serveur : on renvoie celui du produit modifié (sans lui, un livre
+      // était pris pour un événement et la sauvegarde refusée « type non modifiable »).
+      productType: editingEvent.productType || "event",
       date: editDate,
       time: editTime,
       endDate: editEndDate || null,
@@ -1902,6 +1905,8 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
                   />
                 </div>
 
+                {(editingEvent.productType ?? "event") === "event" && (
+                  <>
                 <div className="space-y-1">
                   <label className="text-xs font-bold text-gray-700">Date</label>
                   <input
@@ -1924,6 +1929,25 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
                   />
                 </div>
 
+                  </>
+                )}
+
+                {(editingEvent.productType ?? "event") === "pickup" && (
+                  <div className="space-y-1 sm:col-span-2">
+                    <label className="text-xs font-bold text-gray-700">Retrait possible jusqu'au</label>
+                    <input
+                      type="date"
+                      required
+                      value={editEndDate}
+                      onChange={(e) => setEditEndDate(e.target.value)}
+                      className="w-full rounded-xl border border-gray-200 py-2.5 px-4 text-xs outline-none text-gray-700"
+                    />
+                    <p className="text-[11px] font-medium text-gray-500">Le livre reste en vente et retirable jusqu'à cette date (180 jours maximum après la mise en vente).</p>
+                  </div>
+                )}
+
+                {(editingEvent.productType ?? "event") === "event" && (
+                  <>
                 <div className="space-y-1">
                   <label className="text-xs font-bold text-gray-700">
                     Date de fin <span className="font-semibold text-gray-400">(facultatif)</span>
@@ -1956,6 +1980,9 @@ export default function OrganizerDashboard({ user, events, onEventCreated, setAc
                   Les billets cessent d'être scannables {EVENT_SCAN_GRACE_HOURS} h après la fin.
                   Sans fin renseignée, l'événement est considéré comme durant {EVENT_DEFAULT_DURATION_HOURS} h.
                 </p>
+
+                  </>
+                )}
 
                 <div className="space-y-1">
                   <label className="text-xs font-bold text-gray-700">Prix de base (XOF)</label>
