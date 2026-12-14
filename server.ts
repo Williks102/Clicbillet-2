@@ -126,7 +126,9 @@ app.use((req: express.Request, res: express.Response, next: express.NextFunction
 });
 
 // Sécurisation des endpoints administrateurs et organisateurs
-app.use("/api/admin", requireAuth, requireRole("admin"), auditAdminActions, requireAdminMfa);
+// La 2FA passe AVANT l'audit : une requête refusée faute de second facteur n'a rien exécuté et ne doit
+// pas apparaître dans le journal comme une action admin.
+app.use("/api/admin", requireAuth, requireRole("admin"), requireAdminMfa, auditAdminActions);
 app.use("/api/organizer", requireAuth);
 app.use("/api/vendor", requireAuth);
 

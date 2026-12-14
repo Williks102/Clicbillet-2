@@ -15,7 +15,7 @@ import { getDB, saveDB } from "../lib/db.js";
 import { requireAuth, optionalAuth } from "../lib/auth.js";
 import { validateCheckout } from "../lib/validators.js";
 import { refusFenetreDeVente, refusTarifInconnu, cleDuTarif } from "../lib/ticketTypes.js";
-import { runInBackground, isEventPast, generateTicketQrCode } from "../lib/utils.js";
+import { runInBackground, echapperLike, isEventPast, generateTicketQrCode } from "../lib/utils.js";
 import { sendOrganizerSaleEmail, sendTicketEmail } from "../lib/email.js";
 import { BOOKS_ENABLED } from "../lib/config.js";
 import { checkoutRateLimiter, quotaDisponible } from "../lib/rateLimiters.js";
@@ -168,7 +168,7 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
             .from("tickets")
             .select("id")
             .eq("event_id", eventId)
-            .ilike("buyer_email", buyerEmail)
+            .ilike("buyer_email", echapperLike(buyerEmail))
             .like("transaction_ref", "PAID-%")
             .limit(1);
           if (dejaAchete && dejaAchete.length > 0) {
@@ -247,7 +247,7 @@ router.post("/api/checkout", checkoutRateLimiter, optionalAuth, validateCheckout
         .select("id", { count: "exact", head: true })
         .eq("event_id", eventId)
         .like("transaction_ref", "PENDING-%")
-        .eq("buyer_email", buyerEmail);
+        .ilike("buyer_email", echapperLike(buyerEmail));
       if ((enAttenteAcheteur || 0) + totalQuantity > MAX_EN_ATTENTE_PAR_ACHETEUR) {
         return res.status(409).json({ error: "Vous avez déjà des billets en attente de paiement pour cet événement. Réglez-les ou attendez leur expiration avant d'en réserver d'autres." });
       }

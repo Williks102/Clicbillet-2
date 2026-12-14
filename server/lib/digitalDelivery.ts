@@ -39,7 +39,8 @@ export async function livrerCommandeNumerique(group: Array<{ id?: string; buyerE
   for (const t of group) {
     if (!t.id) continue;
     try {
-      await emettreLienLivre({ id: t.id, buyerEmail: t.buyerEmail, buyerName: t.buyerName, title: t.eventTitle });
+      const ok = await emettreLienLivre({ id: t.id, buyerEmail: t.buyerEmail, buyerName: t.buyerName, title: t.eventTitle });
+      if (!ok) console.error(`[Livres] ALERTE : lien non émis pour le billet ${t.id} (paiement confirmé). L'acheteur doit redemander son lien.`);
     } catch (err: any) {
       console.error("[Livres] Livraison échouée :", err.message);
     }

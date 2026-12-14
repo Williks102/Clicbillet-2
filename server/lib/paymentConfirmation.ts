@@ -210,7 +210,19 @@ export async function confirmPaymentForTickets(resolvedTickets: ResolvedTicket[]
     let typeProduit = "event";
     let finRetrait: string | null = null;
     if (BOOKS_ENABLED && isSupabaseEnabled && supabase) {
-      const { data: evt } = await supabase.from("events").select("product_type, end_date").eq("id", first.eventId).maybeSingle();
+      // Une erreur transitoire ne doit pas faire passer un livre numérique pour un événement
+      // (il recevrait un e-mail de billet sans lien) : on réessaie, puis on alerte bruyamment.
+      let evt: any = null;
+      let echec: any = null;
+      for (let essai = 1; essai <= 3; essai++) {
+        const r = await supabase.from("events").select("product_type, end_date").eq("id", first.eventId).maybeSingle();
+        if (!r.error) { evt = r.data; echec = null; break; }
+        echec = r.error;
+        await new Promise((ok) => setTimeout(ok, 300 * essai));
+      }
+      if (echec) {
+        console.error(`[Livres] ALERTE : type de produit illisible pour l'événement ${first.eventId} (${echec.message}). Commande ${first.id ?? "?"} traitée comme un événement ordinaire ; si c'est un livre numérique, l'acheteur doit redemander son lien.`);
+      }
       typeProduit = evt?.product_type || "event";
       finRetrait = evt?.end_date ?? null;
     }
